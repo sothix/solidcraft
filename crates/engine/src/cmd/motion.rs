@@ -785,11 +785,11 @@ fn drive_with_contact_within(
     }
     // The design the last position on that layout was placed in: one the session alone holds is
     // put back to `baseline` in place, not copied from it again.
-    let placed_in = std::cell::Cell::new(std::ptr::null::<solidcraft_doc::Document>());
+    let placed_in = PlacedIn::default();
     let set = |s: &mut Session, t: f64| {
         let mut prepared = prepared.borrow_mut();
         // Trial order must not affect free anchors or linked joint placements.
-        let again = prepared.is_some() && std::sync::Arc::as_ptr(&s.doc) == placed_in.get() && std::sync::Arc::get_mut(&mut s.doc).is_some();
+        let again = prepared.is_some() && placed_in.again(&mut s.doc);
         if !again {
             s.doc = baseline.clone();
         }
@@ -832,7 +832,7 @@ fn drive_with_contact_within(
         // A part kept at the mirror image of a moved one follows it, as a refresh places it.
         super::component::mirror::follow_in_drive(s);
         if prepared.is_some() {
-            placed_in.set(std::sync::Arc::as_ptr(&s.doc));
+            placed_in.placed(&s.doc);
         }
         sol
     };
@@ -969,6 +969,28 @@ fn drive_with_contact_within(
         out["stopped_by_budget"] = json!({"budget": budget, "fraction": fraction});
     }
     Ok((out, sol))
+}
+
+/// The design a drive placed its last position in. It is held weakly: while it is remembered, no
+/// other design can take its address, so a design at that address is that design.
+#[derive(Default)]
+struct PlacedIn(std::cell::RefCell<std::sync::Weak<solidcraft_doc::Document>>);
+
+impl PlacedIn {
+    /// Remembers `doc` as the design the last position was placed in.
+    fn placed(&self, doc: &std::sync::Arc<solidcraft_doc::Document>) {
+        *self.0.borrow_mut() = std::sync::Arc::downgrade(doc);
+    }
+
+    /// Whether `doc` is the design the last position was placed in and nothing else holds it, so
+    /// it can be put back in place. Forgets that design either way: a design with a weak
+    /// reference to it can't be changed in place.
+    fn again(&self, doc: &mut std::sync::Arc<solidcraft_doc::Document>) -> bool {
+        let last = self.0.take();
+        let same = std::ptr::eq(last.as_ptr(), std::sync::Arc::as_ptr(doc));
+        drop(last);
+        same && std::sync::Arc::get_mut(doc).is_some()
+    }
 }
 
 /// Drive one joint (joint.drive), honouring contact sets.

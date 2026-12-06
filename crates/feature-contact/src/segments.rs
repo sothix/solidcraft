@@ -87,6 +87,48 @@ pub(crate) fn distance(s: &Seg2, t: &Seg2) -> f64 {
     best.min(between)
 }
 
+/// Where two segments come nearest, as [`distance`] looks for it: each place it looks at, with how far
+/// apart the two are there, the point of `s` and the point of `t`. The least of the distances is
+/// [`distance`]'s, to the last bit: each is worked out as it is there. Where the two meet, the points
+/// where they do, at 0.
+pub(crate) fn nearest(s: &Seg2, t: &Seg2) -> Vec<(f64, Vec2, Vec2)> {
+    let met: Vec<(f64, Vec2, Vec2)> = meetings(s, t).map(|p| (0.0, p, p)).collect();
+    if !met.is_empty() {
+        return met;
+    }
+    let mut out = Vec::new();
+    for p in [s.start(), s.end()] {
+        let q = t.point_at(t.closest_param(p));
+        out.push((q.dist(p), p, q));
+    }
+    for q in [t.start(), t.end()] {
+        let p = s.point_at(s.closest_param(q));
+        out.push((p.dist(q), p, q));
+    }
+    match (s, t) {
+        (line @ Seg2::Line { .. }, arc @ Seg2::Arc { center, .. }) => {
+            let foot = line.point_at(line.closest_param(*center));
+            let on = arc.point_at(arc.closest_param(foot));
+            out.push((on.dist(foot), foot, on));
+        }
+        (arc @ Seg2::Arc { center, .. }, line @ Seg2::Line { .. }) => {
+            let foot = line.point_at(line.closest_param(*center));
+            let on = arc.point_at(arc.closest_param(foot));
+            out.push((on.dist(foot), on, foot));
+        }
+        (Seg2::Arc { center: c0, radius, .. }, Seg2::Arc { center: c1, .. }) => {
+            if let Some(along) = (*c1 - *c0).normalized() {
+                for p in [1.0, -1.0].map(|side| *c0 + along * (radius * side)).into_iter().filter(|p| s.distance_to(*p) <= MEET) {
+                    let q = t.point_at(t.closest_param(p));
+                    out.push((q.dist(p), p, q));
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
 /// Whether `p` is in the material the loops bound, for a point that is not on them: how often they
 /// wind round it. An arc winds as its chord does, and once more round a point between the two.
 pub(crate) fn inside(p: Vec2, loops: &[Boxed]) -> bool {

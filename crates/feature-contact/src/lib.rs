@@ -16,8 +16,10 @@ use cad_geom::det::DetMath;
 
 mod pair;
 mod segments;
+mod touch;
 
 pub use pair::{FlatPair, MetLayers};
+pub use touch::{Feature, SAME_GAP, Shape, Touch};
 
 use cad_values::{Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel::{Body, FaceSurface, face_surface, plane_section_regions};
@@ -58,12 +60,19 @@ struct Layer {
     regions: Vec<Region2>,
     /// Every segment of `regions`, with its box.
     segs: Vec<Boxed>,
+    /// For each of `segs`, the one before it in its loop and the one after it (by index in `segs`).
+    around: Vec<(usize, usize)>,
 }
 
 impl Layer {
     fn new(lo: f64, hi: f64, regions: Vec<Region2>) -> Self {
         let segs = regions.iter().flat_map(Region2::loops).flat_map(|l| &l.segs).map(|s| (*s, s.bounds())).collect();
-        Self { lo, hi, regions, segs }
+        let mut around = Vec::new();
+        for l in regions.iter().flat_map(Region2::loops) {
+            let (first, n) = (around.len(), l.segs.len());
+            around.extend((0..n).map(|i| (first + (i + n - 1) % n, first + (i + 1) % n)));
+        }
+        Self { lo, hi, regions, segs, around }
     }
 
     /// Whether the layer is of lines and arcs alone, near enough to the origin to be compared.

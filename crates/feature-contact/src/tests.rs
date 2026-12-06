@@ -701,3 +701,240 @@ fn one_loop_does_not_stand_for_two_walls_a_hair_apart() {
     assert!(!is_whole(&section(vec![inner]), 5.0, &walls), "without the outer wall");
     assert!(is_whole(&section(vec![outer]), 5.0, &[circle(5.0), circle(5.0)]), "one wall in two faces");
 }
+
+/// Where `m` puts the point `p` of its body.
+fn placed(m: &Mat, p: Vec3) -> Vec3 {
+    let [x, y, z, s] = m.map(|[a, b, c, _]| Vec3::new(a, b, c));
+    x * p.x + y * p.y + z * p.z + s
+}
+
+/// A feature's 2D point in its body's frame, at level `h`.
+fn at3(f: &Feature, p: Vec2, h: f64) -> Vec3 {
+    f.plane.to_world(p) + f.plane.normal() * h
+}
+
+/// How far the point `p` (in its body's frame) is from the feature, in its plane and from its layer.
+fn off_feature(f: &Feature, p: Vec3) -> f64 {
+    let (q, h) = (f.plane.to_local(p), f.plane.height(p));
+    let across = match f.shape {
+        Shape::Edge { a, b } => Seg2::Line { a, b }.distance_to(q),
+        Shape::Arc { center, radius, start, sweep, .. } => Seg2::Arc { center, radius, start, sweep }.distance_to(q),
+        Shape::Corner { at, .. } => at.dist(q),
+        Shape::Cap => 0.0,
+    };
+    across.max(f.lo - h).max(h - f.hi)
+}
+
+/// The touches of `b`, placed by `at_b`, with `a`, placed by `at_a`, where the two are clear of each
+/// other: the first at the gap [`FlatPair::gap`] gives, to the last bit, the rest within
+/// [`SAME_GAP`] of it, each with its points on its features and `gap` apart where the two stand. The
+/// gap and the touches.
+fn touches_of(a: &Body, at_a: &Mat, b: &Body, at_b: &Mat) -> (f64, Vec<Touch>) {
+    let (oa, ob) = (outlines(a), outlines(b));
+    let pair = FlatPair::new(&oa, at_a, &ob, at_b).expect("both flat");
+    assert!(pair.overlap(TOUCH).expect("decided").is_empty(), "clear of each other");
+    let none = MetLayers::default();
+    let (gap, touches) = (pair.gap(&none), pair.touches(&none));
+    assert_eq!(touches.first().map(|t| t.gap.to_bits()), Some(gap.to_bits()), "{touches:?}");
+    for t in &touches {
+        assert!(t.gap >= gap && t.gap <= gap + SAME_GAP, "{t:?}");
+        let apart = placed(at_a, t.at.0).dist(placed(at_b, t.at.1));
+        assert!((apart - t.gap).abs() < 1e-9, "{apart} {t:?}");
+        assert!(off_feature(&t.a, t.at.0) < 1e-9 && off_feature(&t.b, t.at.1) < 1e-9, "{t:?}");
+    }
+    (gap, touches)
+}
+
+/// The arc of a feature: centre (in its body's frame), radius and whether the material is inside it.
+fn arc_of(f: &Feature) -> (Vec3, f64, bool) {
+    match f.shape {
+        Shape::Arc { center, radius, convex, .. } => (at3(f, center, f.lo), radius, convex),
+        other => panic!("not an arc: {other:?}"),
+    }
+}
+
+fn near(p: Vec3, x: f64, y: f64) -> bool {
+    p.x.det_hypot(p.y).is_finite() && (p.x - x).abs() < 1e-9 && (p.y - y).abs() < 1e-9
+}
+
+/// A square of side 2 with a corner at its origin, turned by `turn` about z and moved to `to`.
+fn square_at(to: Vec3, turn: f64) -> (Body, Mat) {
+    (plate(rect(0.0, 0.0, 2.0, 2.0), Vec::new(), 0.0, 1.0), turned(to, 0.0, turn))
+}
+
+const G: f64 = 1e-3;
+
+#[test]
+fn touches_round_on_round_outside_and_within() {
+    let (c, s) = (0.6, 0.8);
+    // A disc of radius 2 and one of 3, their walls G apart.
+    let (_, t) = touches_of(&round(0.0, 0.0, 2.0, 0.0, 1.0), &IDENTITY, &round(0.0, 0.0, 3.0, 0.0, 1.0), &shift(c * (5.0 + G), s * (5.0 + G), 0.0));
+    assert_eq!(t.len(), 1, "{t:?}");
+    assert!((t[0].gap - G).abs() < 1e-9);
+    let ((ca, ra, xa), (cb, rb, xb)) = (arc_of(&t[0].a), arc_of(&t[0].b));
+    assert!(near(ca, 0.0, 0.0) && near(cb, 0.0, 0.0) && (ra - 2.0).abs() < 1e-9 && (rb - 3.0).abs() < 1e-9 && xa && xb, "{t:?}");
+    // A pin of radius 2 in a hole of radius 3, G from its wall; and the other way round.
+    let holed = plate(rect(-10.0, -10.0, 20.0, 20.0), vec![Loop2::circle(Vec2::ZERO, 3.0)], 0.0, 1.0);
+    let pin = round(0.0, 0.0, 2.0, 0.0, 1.0);
+    let at = shift(c * (1.0 - G), s * (1.0 - G), 0.0);
+    let (_, t) = touches_of(&holed, &IDENTITY, &pin, &at);
+    assert_eq!(t.len(), 1, "{t:?}");
+    let ((ca, ra, xa), (cb, rb, xb)) = (arc_of(&t[0].a), arc_of(&t[0].b));
+    assert!(near(ca, 0.0, 0.0) && near(cb, 0.0, 0.0) && (ra - 3.0).abs() < 1e-9 && (rb - 2.0).abs() < 1e-9 && !xa && xb, "{t:?}");
+    assert!((t[0].gap - G).abs() < 1e-9);
+    let (_, t) = touches_of(&pin, &at, &holed, &IDENTITY);
+    assert_eq!(t.len(), 1, "{t:?}");
+    assert!(arc_of(&t[0].a).2 && !arc_of(&t[0].b).2, "{t:?}");
+}
+
+#[test]
+fn touches_round_and_corner_on_a_straight_edge_and_corner_on_round() {
+    let bar = plate(rect(0.0, 0.0, 10.0, 4.0), Vec::new(), 0.0, 1.0);
+    // A disc under the bar's lower edge.
+    let (_, t) = touches_of(&bar, &IDENTITY, &round(0.0, 0.0, 2.0, 0.0, 1.0), &shift(4.3, -2.0 - G, 0.0));
+    assert_eq!(t.len(), 1, "{t:?}");
+    let Shape::Edge { a, b } = t[0].a.shape else { panic!("{t:?}") };
+    let (a3, b3) = (at3(&t[0].a, a, 0.0), at3(&t[0].a, b, 0.0));
+    assert!((near(a3, 0.0, 0.0) && near(b3, 10.0, 0.0)) || (near(a3, 10.0, 0.0) && near(b3, 0.0, 0.0)), "{t:?}");
+    // The material is to the left of the edge: above it.
+    let left = t[0].a.plane.to_world((b - a).perp());
+    assert!(left.y > 0.0, "{left:?}");
+    let (cb, rb, xb) = arc_of(&t[0].b);
+    assert!(near(cb, 0.0, 0.0) && (rb - 2.0).abs() < 1e-9 && xb && (t[0].gap - G).abs() < 1e-9, "{t:?}");
+    // A square standing on a corner over its upper edge.
+    let (square, at) = square_at(Vec3::new(5.0, 4.0 + G, 0.0), 30f64.to_radians());
+    let (_, t) = touches_of(&bar, &IDENTITY, &square, &at);
+    assert_eq!(t.len(), 1, "{t:?}");
+    assert!(matches!(t[0].a.shape, Shape::Edge { .. }), "{t:?}");
+    let Shape::Corner { at: corner, turn } = t[0].b.shape else { panic!("{t:?}") };
+    assert!(near(at3(&t[0].b, corner, 0.0), 0.0, 0.0) && (turn - FRAC_PI_2).abs() < 1e-9 && (t[0].gap - G).abs() < 1e-9, "{t:?}");
+    // The same square's corner over a disc of radius 3, pointing at its centre.
+    let up = 75f64.to_radians();
+    let (square, at) = square_at(Vec3::new(up.det_cos() * (3.0 + G), up.det_sin() * (3.0 + G), 0.0), 30f64.to_radians());
+    let (_, t) = touches_of(&round(0.0, 0.0, 3.0, 0.0, 1.0), &IDENTITY, &square, &at);
+    assert_eq!(t.len(), 1, "{t:?}");
+    let (ca, ra, xa) = arc_of(&t[0].a);
+    assert!(near(ca, 0.0, 0.0) && (ra - 3.0).abs() < 1e-9 && xa, "{t:?}");
+    assert!(matches!(t[0].b.shape, Shape::Corner { turn, .. } if (turn - FRAC_PI_2).abs() < 1e-9) && (t[0].gap - G).abs() < 1e-9, "{t:?}");
+}
+
+/// Nearest where a straight piece meets a round one: at a corner it is the corner; where the two run
+/// on smoothly (a slot's end), it is each of them, at the same gap.
+#[test]
+fn touches_where_two_pieces_meet() {
+    let v = Vec2::new;
+    let quarter = Loop2 {
+        segs: vec![
+            Seg2::Line { a: v(0.0, 0.0), b: v(3.0, 0.0) },
+            Seg2::Arc { center: v(0.0, 0.0), radius: 3.0, start: 0.0, sweep: FRAC_PI_2 },
+            Seg2::Line { a: v(0.0, 3.0), b: v(0.0, 0.0) },
+        ],
+    };
+    let k = (1.0 + G) * std::f64::consts::FRAC_1_SQRT_2;
+    let (_, t) = touches_of(&plate(quarter, Vec::new(), 0.0, 1.0), &IDENTITY, &round(0.0, 0.0, 1.0, 0.0, 1.0), &shift(3.0 + k, -k, 0.0));
+    assert_eq!(t.len(), 1, "{t:?}");
+    let Shape::Corner { at, turn } = t[0].a.shape else { panic!("{t:?}") };
+    assert!(near(at3(&t[0].a, at, 0.0), 3.0, 0.0) && (turn - FRAC_PI_2).abs() < 1e-9 && (t[0].gap - G).abs() < 1e-9, "{t:?}");
+    assert!(arc_of(&t[0].b).2);
+    let slot = Loop2 {
+        segs: vec![
+            Seg2::Line { a: v(0.0, -2.0), b: v(10.0, -2.0) },
+            Seg2::Arc { center: v(10.0, 0.0), radius: 2.0, start: -FRAC_PI_2, sweep: PI },
+            Seg2::Line { a: v(10.0, 2.0), b: v(0.0, 2.0) },
+            Seg2::Arc { center: v(0.0, 0.0), radius: 2.0, start: FRAC_PI_2, sweep: PI },
+        ],
+    };
+    // A square's corner pointing up at the end of the slot's lower edge.
+    let (square, at) = square_at(Vec3::new(10.0, -2.0 - G, 0.0), (-135f64).to_radians());
+    let (_, t) = touches_of(&plate(slot, Vec::new(), 0.0, 1.0), &IDENTITY, &square, &at);
+    assert_eq!(t.len(), 2, "{t:?}");
+    assert!(matches!(t[0].a.shape, Shape::Edge { .. }) || matches!(t[1].a.shape, Shape::Edge { .. }), "{t:?}");
+    assert!(t.iter().any(|t| matches!(t.a.shape, Shape::Arc { radius, convex: true, .. } if (radius - 2.0).abs() < 1e-9)), "{t:?}");
+    assert!(t.iter().all(|t| matches!(t.b.shape, Shape::Corner { .. }) && (t.gap - G).abs() < 1e-9), "{t:?}");
+}
+
+/// A disc in a notch, as near one side as the other: both touches, at one gap.
+#[test]
+fn touches_two_at_once_in_a_notch() {
+    let v = Vec2::new;
+    let notched = Loop2::polygon(&[v(0.0, 0.0), v(10.0, 0.0), v(10.0, 4.0), v(6.0, 4.0), v(6.0, 1.0), v(4.0, 1.0), v(4.0, 4.0), v(0.0, 4.0)]);
+    let part = plate(notched, Vec::new(), 0.0, 1.0);
+    // Turned, so that the disc meets the walls away from where its outline may be split.
+    let turn = 0.4;
+    let at_a = turned(Vec3::ZERO, 0.0, turn);
+    let centre = placed(&at_a, Vec3::new(5.0, 2.5, 0.0));
+    let (_, t) = touches_of(&part, &at_a, &round(0.0, 0.0, 1.0 - G, 0.0, 1.0), &shift(centre.x, centre.y, 0.0));
+    assert_eq!(t.len(), 2, "{t:?}");
+    let mut walls: Vec<f64> = t
+        .iter()
+        .map(|t| match t.a.shape {
+            Shape::Edge { a, b } => {
+                let (a, b) = (at3(&t.a, a, 0.0), at3(&t.a, b, 0.0));
+                assert!((a.x - b.x).abs() < 1e-9, "{t:?}");
+                a.x
+            }
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    walls.sort_by(f64::total_cmp);
+    assert!((walls[0] - 4.0).abs() < 1e-9 && (walls[1] - 6.0).abs() < 1e-9, "{walls:?}");
+    assert!(t.iter().all(|t| (t.gap - G).abs() < 1e-9 && arc_of(&t.b).2));
+    // The same answer, in the same order, asked again.
+    let (_, again) = touches_of(&part, &at_a, &round(0.0, 0.0, 1.0 - G, 0.0, 1.0), &shift(centre.x, centre.y, 0.0));
+    assert_eq!(t, again);
+}
+
+/// Both parts moved and turned, the second turned over: what is found on each is in its own frame.
+#[test]
+fn touches_are_given_in_each_part_s_own_frame() {
+    let bar = plate(rect(0.0, 0.0, 10.0, 4.0), Vec::new(), 0.0, 1.0);
+    let at_a = turned(Vec3::new(3.0, -2.0, 0.0), 0.0, 0.7);
+    let centre = placed(&at_a, Vec3::new(4.3, -2.0 - G, 0.0));
+    for (roll, z) in [(0.0, 0.0), (PI, 1.0)] {
+        let at_b = turned(Vec3::new(centre.x, centre.y, z), roll, -0.4);
+        let (_, t) = touches_of(&bar, &at_a, &round(0.0, 0.0, 2.0, 0.0, 1.0), &at_b);
+        assert_eq!(t.len(), 1, "{t:?}");
+        let Shape::Edge { a, b } = t[0].a.shape else { panic!("{t:?}") };
+        let (a3, b3) = (at3(&t[0].a, a, 0.0), at3(&t[0].a, b, 0.0));
+        assert!((near(a3, 0.0, 0.0) && near(b3, 10.0, 0.0)) || (near(a3, 10.0, 0.0) && near(b3, 0.0, 0.0)), "{t:?}");
+        assert!(t[0].a.plane.to_world((b - a).perp()).y > 0.0, "{t:?}");
+        let (cb, rb, xb) = arc_of(&t[0].b);
+        assert!(near(cb, 0.0, 0.0) && (rb - 2.0).abs() < 1e-9 && xb && (t[0].gap - G).abs() < 1e-9, "roll {roll}: {t:?}");
+        assert!((t[0].b.lo - 0.0).abs() < 1e-9 && (t[0].b.hi - 1.0).abs() < 1e-9 || (t[0].b.lo + 1.0).abs() < 1e-9 && t[0].b.hi.abs() < 1e-9);
+    }
+}
+
+/// A disc lying on a plate: the caps.
+#[test]
+fn touches_of_a_part_lying_on_another_are_its_caps() {
+    let bar = plate(rect(0.0, 0.0, 10.0, 4.0), Vec::new(), 0.0, 1.0);
+    let (gap, t) = touches_of(&bar, &IDENTITY, &round(0.0, 0.0, 1.0, 0.0, 1.0), &shift(5.0, 2.0, 1.0 + G));
+    assert!((gap - G).abs() < 1e-9 && t.len() == 1 && t[0].a.shape == Shape::Cap && t[0].b.shape == Shape::Cap, "{t:?}");
+}
+
+/// At placements all round a notched part with a hole, of a disc and of a square, level with it and
+/// above it: the touches agree with the gap.
+#[test]
+fn touches_agree_with_the_gap() {
+    let v = Vec2::new;
+    let notched = Loop2::polygon(&[v(0.0, 0.0), v(10.0, 0.0), v(10.0, 4.0), v(6.0, 4.0), v(6.0, 1.0), v(4.0, 1.0), v(4.0, 4.0), v(0.0, 4.0)]);
+    let part = plate(notched, vec![Loop2::circle(v(2.0, 2.0), 0.8)], 0.0, 1.0);
+    let others = [round(0.0, 0.0, 0.5, 0.0, 1.0), plate(rect(-0.7, -0.3, 1.4, 0.6), Vec::new(), 0.0, 1.0)];
+    let mut numbers = Numbers(0x2545_F491_4F6C_DD1D);
+    let (mut asked, mut several) = (0, 0);
+    for _ in 0..400 {
+        let other = &others[usize::from(numbers.next() < 0.5)];
+        let z = if numbers.next() < 0.2 { 1.0 + numbers.next() } else { 0.0 };
+        let at = turned(Vec3::new(14.0 * numbers.next() - 2.0, 8.0 * numbers.next() - 2.0, z), 0.0, TAU * numbers.next());
+        let (oa, ob) = (outlines(&part), outlines(other));
+        let Some(pair) = FlatPair::new(&oa, &IDENTITY, &ob, &at) else { continue };
+        if !pair.overlap(TOUCH).expect("decided").is_empty() {
+            continue;
+        }
+        let (_, t) = touches_of(&part, &IDENTITY, other, &at);
+        asked += 1;
+        several += usize::from(t.len() > 1);
+    }
+    assert!(asked > 100, "{asked}");
+    eprintln!("{asked} placements, {several} with more than one touch");
+}

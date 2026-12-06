@@ -1,5 +1,5 @@
 //! Two flat parts where they stand: whether they share volume, and how far apart they are.
-use cad_values::{Loop2, Region2, Seg2, Vec2, Vec3};
+use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel::{BoolOp, planar_regions_boolean};
 use solidcraft_math::prelude::*;
 use solidcraft_math::{ArcMap, Rigid3};
@@ -19,8 +19,8 @@ const MAX_COMPARED: usize = 1 << 20;
 /// bodies', and the layers' indices. The default, no layers, is of parts clear of each other.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MetLayers {
-    along: (usize, usize),
-    layers: Vec<(usize, usize)>,
+    pub(crate) along: (usize, usize),
+    pub(crate) layers: Vec<(usize, usize)>,
 }
 
 impl MetLayers {
@@ -31,9 +31,15 @@ impl MetLayers {
 
 /// Two flat parts where they stand, in the plane of the first.
 pub struct FlatPair<'a> {
-    along: (usize, usize),
-    a: &'a [Layer],
-    b: Vec<Layer>,
+    pub(crate) along: (usize, usize),
+    pub(crate) a: &'a [Layer],
+    pub(crate) b: Vec<Layer>,
+    /// The planes of the two outlines, each in its own body's frame.
+    pub(crate) planes: (Plane, Plane),
+    /// Where a point of `a`'s body is in `b`'s, where the two stand.
+    pub(crate) a_to_b: Rigid3,
+    /// `b`'s layers' levels, as its own outline has them.
+    pub(crate) b_levels: Vec<(f64, f64)>,
 }
 
 impl<'a> FlatPair<'a> {
@@ -73,7 +79,8 @@ impl<'a> FlatPair<'a> {
             Layer::new(p.min(q), p.max(q), regions.collect())
         });
         let layers: Vec<Layer> = layers.collect();
-        layers.iter().all(Layer::is_usable).then_some(Self { along: (ia, ib), a: &a.layers, b: layers })
+        let (planes, a_to_b, b_levels) = ((a.plane, b.plane), b_to_a.inverse(), b.layers.iter().map(|l| (l.lo, l.hi)).collect());
+        layers.iter().all(Layer::is_usable).then_some(Self { along: (ia, ib), a: &a.layers, b: layers, planes, a_to_b, b_levels })
     }
 
     /// How many pairs of segments a check compares at most.
@@ -81,7 +88,7 @@ impl<'a> FlatPair<'a> {
         self.pairs().map(|(_, a, b)| a.segs.len() * b.segs.len()).sum()
     }
 
-    fn pairs(&self) -> impl Iterator<Item = ((usize, usize), &Layer, &Layer)> {
+    pub(crate) fn pairs(&self) -> impl Iterator<Item = ((usize, usize), &Layer, &Layer)> {
         self.a.iter().enumerate().flat_map(|(i, a)| self.b.iter().enumerate().map(move |(j, b)| ((i, j), a, b)))
     }
 
@@ -131,7 +138,7 @@ fn rigid(m: &[[f64; 4]; 4]) -> Option<Rigid3> {
 }
 
 /// How far the thicknesses of two layers overlap (negative: the gap between them).
-fn thickness(a: &Layer, b: &Layer) -> f64 {
+pub(crate) fn thickness(a: &Layer, b: &Layer) -> f64 {
     a.hi.min(b.hi) - a.lo.max(b.lo)
 }
 
@@ -191,7 +198,7 @@ fn boundary_distance(a: &Layer, b: &Layer) -> f64 {
 
 /// Whether a boundary of one outline lies in the other's material, for boundaries that do not meet
 /// (so one point of each loop tells).
-fn one_in_other(a: &Layer, b: &Layer) -> bool {
+pub(crate) fn one_in_other(a: &Layer, b: &Layer) -> bool {
     let any = |of: &Layer, into: &Layer| {
         let starts = of.regions.iter().flat_map(Region2::loops).filter_map(|l| l.segs.first());
         starts.into_iter().any(|s| inside(s.start(), &into.segs))

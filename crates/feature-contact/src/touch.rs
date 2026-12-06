@@ -97,12 +97,11 @@ impl FlatPair<'_> {
     /// pair of features, one of each outline, no more than [`SAME_GAP`] further apart than the
     /// nearest, nearest first (equal gaps in the order of the layers and of their outlines' pieces).
     /// The layers looked at, and the least gap, are [`FlatPair::gap`]'s for `met`, to the last bit.
-    /// Empty when there is nothing to measure.
+    /// Empty when there is nothing to measure, or the outlines do not give the gap.
     pub fn touches(&self, met: &MetLayers) -> Vec<Touch> {
-        let least = self.gap(met);
-        if !least.is_finite() {
+        let Some(least) = self.gap(met).filter(|g| g.is_finite()) else {
             return Vec::new();
-        }
+        };
         let within = least + SAME_GAP;
         let all = met.is_empty() || met.along != self.along;
         let mut found: Vec<(Key, Touch)> = Vec::new();

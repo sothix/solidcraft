@@ -821,18 +821,19 @@ impl ContactGeometry {
     }
 
     /// Where two flat bodies come nearest where `frames` has them ([`FlatPair::touches`]), and
-    /// their gap; `None` when they are not flat parts along one direction there.
+    /// their gap; `None` when they are not flat parts along one direction there, or their outlines do
+    /// not give the gap there ([`FlatPair::gap`]).
     pub(super) fn touches(&self, bodies: (usize, usize), frames: &[Mat]) -> Option<(f64, Vec<Touch>)> {
         let pair = self.flat_pair(bodies, frames)?;
         let none = MetLayers::default();
-        Some((pair.gap(&none), pair.touches(&none)))
+        Some((pair.gap(&none)?, pair.touches(&none)))
     }
 
     /// The gap between two flat bodies where `frames` has them ([`FlatPair::gap`] of all their
     /// layers: 0 where they touch or pass into each other); `None` when they are not flat parts along
-    /// one direction there.
+    /// one direction there, or their outlines do not give the gap there.
     pub(super) fn flat_gap(&self, bodies: (usize, usize), frames: &[Mat]) -> Option<f64> {
-        Some(self.flat_pair(bodies, frames)?.gap(&MetLayers::default()))
+        self.flat_pair(bodies, frames)?.gap(&MetLayers::default())
     }
 
     /// [`FlatPair::carrier_gap`] of the touch `key` between two flat bodies where `frames` has them.
@@ -915,7 +916,7 @@ impl ContactGeometry {
     }
 
     /// The least gap between the bodies of `pairs` where `frames` has them clear of each other: of flat
-    /// parts between the layers that were found overlapping, else their
+    /// parts between the layers that were found overlapping, where their outlines give it, else their
     /// exact distance ([`solidcraft_kernel::body_distance`]), less the meshes' chord tolerances
     /// where it could only be measured on the meshes, so the gap is never more than the bodies'.
     /// Between bodies that pass into each other it means nothing (a distance does not tell them
@@ -930,10 +931,11 @@ impl ContactGeometry {
             };
             if let Some(met) = &pair.met
                 && let Some(flat) = self.flat_pair(pair.bodies, frames)
+                && let Some(gap) = flat.gap(met)
             {
                 least = least.min(match self.held_of(pair.bodies) {
                     Some(held) => flat.gap_leaving_out(met, held, self.around),
-                    None => flat.gap(met),
+                    None => gap,
                 });
                 continue;
             }

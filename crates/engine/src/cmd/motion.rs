@@ -13,7 +13,7 @@ use solidcraft_geom::{Aabb3, Bvh};
 use solidcraft_kernel::Body;
 
 use super::CommandSpec;
-use super::joints::{cannot_move, effective_values, joint_id, occurrence_id, place_grounded, value};
+use super::joints::{cannot_move, effective_values, joint_id, occurrence_id, place_grounded, place_grounded_on, value};
 use crate::params::{bad, bool_, move3, str_, unique_reference, vec3};
 use crate::schema::motion::{
     ContactCheck, ContactCollision, ContactCreateParams, ContactEditParams, ContactEnableParams, ContactNoParams, ContactSetChange,
@@ -773,25 +773,67 @@ fn drive_with_contact_within(
             ((id, i), from.unwrap_or(0.0))
         })
         .collect();
+    // With contact sets on, a drive places the design at many positions between where its joints
+    // are and where they are driven to, which differ only in the values of the joints driven. The
+    // joints' frames are found and the solve is laid out once for them all.
+    let (state, held_contents) = (s.model.state(), baseline.rigid_group_joints());
+    let prepared =
+        std::cell::RefCell::new(if s.doc.assembly.contact_enabled { joints::Prepared::new(&baseline, &state, &held_contents) } else { None });
+    #[cfg(test)]
+    if prepared.borrow().is_some() {
+        super::joints::solve_counts::laid_out();
+    }
+    // The design the last position on that layout was placed in: one the session alone holds is
+    // put back to `baseline` in place, not copied from it again.
+    let placed_in = std::cell::Cell::new(std::ptr::null::<solidcraft_doc::Document>());
     let set = |s: &mut Session, t: f64| {
+        let mut prepared = prepared.borrow_mut();
         // Trial order must not affect free anchors or linked joint placements.
-        s.doc = baseline.clone();
+        let again = prepared.is_some() && std::sync::Arc::as_ptr(&s.doc) == placed_in.get() && std::sync::Arc::get_mut(&mut s.doc).is_some();
+        if !again {
+            s.doc = baseline.clone();
+        }
         s.pending_moves.clone_from(&moves0.0);
         s.exploded.clone_from(&moves0.1);
         s.pending_move_records.clone_from(&moves0.2);
         let doc = s.doc_mut();
+        if again {
+            // A position on the layout changes the values of the joints and where the
+            // occurrences are, nothing else (`place_grounded_on`).
+            for (j, from) in doc.assembly.joints.iter_mut().zip(&baseline.assembly.joints) {
+                j.values.clone_from(&from.values);
+            }
+            for (o, from) in doc.occurrences.iter_mut().zip(&baseline.occurrences) {
+                o.transform = from.transform;
+            }
+            // A mirror the last position's parts no longer place (`follow_in_drive`) is the
+            // design's again.
+            if doc.assembly.mirrors != baseline.assembly.mirrors {
+                doc.assembly.mirrors.clone_from(&baseline.assembly.mirrors);
+            }
+            #[cfg(test)]
+            assert!(*doc == *baseline, "a design put back in place is the one the drive started from");
+        }
+        let mut stored = Vec::with_capacity(want.len());
         for ((id, a), (_, b)) in start.iter().zip(want) {
             if let Some(j) = doc.assembly.joints.iter_mut().find(|j| j.id == *id) {
                 let mut q: Vec<f64> = b.iter().enumerate().map(|(i, bv)| a.get(i).copied().unwrap_or(0.0) * (1.0 - t) + bv * t).collect();
                 joints::clamp(j, &mut q);
+                stored.push((*id, q.clone()));
                 j.values = q;
             }
         }
         // A drive moves nothing in a joined group nothing fixed reaches (#26373): the solve places
         // the group's parts, but the trial keeps them where the design has them.
-        let sol = place_grounded(s, &held);
+        let sol = match prepared.as_mut() {
+            Some(prepared) => place_grounded_on(s, &held, prepared, &stored),
+            None => place_grounded(s, &held),
+        };
         // A part kept at the mirror image of a moved one follows it, as a refresh places it.
         super::component::mirror::follow_in_drive(s);
+        if prepared.is_some() {
+            placed_in.set(std::sync::Arc::as_ptr(&s.doc));
+        }
         sol
     };
     // With contact sets enabled, place at t = 0 before building contact geometry. Otherwise skip

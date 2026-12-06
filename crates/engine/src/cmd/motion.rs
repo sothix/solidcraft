@@ -42,6 +42,8 @@ pub(crate) use analysis::part_place;
 mod animation;
 #[path = "motion_trace.rs"]
 pub(crate) mod associative;
+#[path = "contact_slide.rs"]
+pub(crate) mod contact_slide;
 #[path = "contact_sweep.rs"]
 pub(crate) mod contact_sweep;
 #[path = "route_check.rs"]
@@ -755,6 +757,21 @@ fn drive_with_contact_within(
     given: &BTreeSet<(u64, usize)>,
     stop_at_budget: bool,
 ) -> Result<(Value, joints::Solution)> {
+    drive_holding(s, want, given, stop_at_budget, None)
+}
+
+/// [`drive_with_contact_within`] holding the touches of `holds` (a drag that slides,
+/// [`contact_slide`]): the gaps leave them out, every position checked has them where they were held
+/// and on their features, and where one runs off the end of its feature the drive stops there
+/// (`stopped_by_feature_end` {fraction}). A position where a held touch is not as held is an error
+/// ([`contact_slide::broken`]). Without `holds` it is [`drive_with_contact_within`].
+fn drive_holding(
+    s: &mut Session,
+    want: &[(u64, Vec<f64>)],
+    given: &BTreeSet<(u64, usize)>,
+    stop_at_budget: bool,
+    holds: Option<&contact_slide::Holds>,
+) -> Result<(Value, joints::Solution)> {
     let baseline = s.doc.clone();
     // #25873: a solve moves a shown view's shown placement along with the design. The trials below
     // reset the design to `baseline` over and over, so the moves the drive started with go back at
@@ -841,7 +858,14 @@ fn drive_with_contact_within(
     // open loops from newly opened ones.
     let mut open_at_start: Option<BTreeSet<u64>> =
         if s.doc.assembly.contact_enabled { Some(set(s, 0.0).conflicts.iter().map(|c| c.0).collect()) } else { None };
-    let cache = if s.doc.assembly.contact_enabled { Some(contact_sweep::ContactGeometry::new(s)?) } else { None };
+    let mut cache = if s.doc.assembly.contact_enabled { Some(contact_sweep::ContactGeometry::new(s)?) } else { None };
+    if let Some(holds) = holds
+        && !cache.as_mut().is_some_and(|cache| holds.attach(cache))
+    {
+        return Err(contact_slide::broken());
+    }
+    // Where a held touch ran off its feature: the last fraction on it.
+    let mut feature_end = None;
     let mut sol;
     let mut stopped = None;
     let mut ran: Option<&'static str> = None;
@@ -881,9 +905,36 @@ fn drive_with_contact_within(
                     break;
                 }
                 set(s, hi);
+                let mut hi = hi;
+                if let Some(holds) = holds {
+                    match holds.state(&cache.frames(s)?) {
+                        contact_slide::State::On => {}
+                        contact_slide::State::Broken => return Err(contact_slide::broken()),
+                        contact_slide::State::Off => {
+                            // Back to the end of the feature: the last position on it.
+                            let (mut on, mut off) = (lo, hi);
+                            for _ in 0..contact_slide::END_STEPS {
+                                let mid = 0.5 * (on + off);
+                                set(s, mid);
+                                match holds.state(&cache.frames(s)?) {
+                                    contact_slide::State::On => on = mid,
+                                    contact_slide::State::Off => off = mid,
+                                    contact_slide::State::Broken => return Err(contact_slide::broken()),
+                                }
+                            }
+                            set(s, on);
+                            hi = on;
+                            feature_end = Some(on);
+                        }
+                    }
+                }
                 let Some(hits) = overlaps(s, &mut spent, true, &mut ran)? else { break };
                 if !hits.is_empty() {
+                    feature_end = None;
                     bracket = Some((lo, hi, hits));
+                    break;
+                }
+                if feature_end.is_some() {
                     break;
                 }
                 lo = hi;
@@ -909,12 +960,19 @@ fn drive_with_contact_within(
                             Some((t, solved)) if t == lo => solved,
                             _ => set(s, lo),
                         };
+                        if let Some(holds) = holds
+                            && holds.state(&cache.frames(s)?) != contact_slide::State::On
+                        {
+                            return Err(contact_slide::broken());
+                        }
                         let (a, b) = hits.first().map(|h| (h.a.clone(), h.b.clone())).unwrap_or_default();
                         stopped = Some(json!({"a": a, "b": b, "fraction": lo}));
                     }
                 }
             } else if let Some(lo) = budget_lo {
                 sol = set(s, lo);
+            } else if let Some(end) = feature_end {
+                sol = set(s, end);
             } else {
                 sol = set(s, 1.0);
             }
@@ -945,7 +1003,7 @@ fn drive_with_contact_within(
         if let Some(mut name) = opened(&sol) {
             // The furthest the loops still close, short of where contact stopped; the joint named is
             // the one whose loop opens first.
-            let (mut lo, mut hi) = (0.0, stopped.as_ref().and_then(|v| v["fraction"].as_f64()).or(budget_lo).unwrap_or(1.0));
+            let (mut lo, mut hi) = (0.0, stopped.as_ref().and_then(|v| v["fraction"].as_f64()).or(budget_lo).or(feature_end).unwrap_or(1.0));
             for _ in 0..14 {
                 let mid = (lo + hi) / 2.0;
                 match opened(&set(s, mid)) {
@@ -955,6 +1013,7 @@ fn drive_with_contact_within(
             }
             sol = set(s, lo);
             stopped = None;
+            feature_end = None;
             if loop_work_ran_out {
                 (budget_lo, ran) = (Some(lo), Some("work"));
             } else {
@@ -967,6 +1026,9 @@ fn drive_with_contact_within(
     let mut out = json!({"values": values, "stopped_by_contact": stopped, "stopped_by_loop": stopped_by_loop, "conflicts": sol.conflicts.len()});
     if let (Some(fraction), Some(budget)) = (budget_lo, ran) {
         out["stopped_by_budget"] = json!({"budget": budget, "fraction": fraction});
+    }
+    if let Some(fraction) = feature_end {
+        out["stopped_by_feature_end"] = json!({"fraction": fraction});
     }
     Ok((out, sol))
 }

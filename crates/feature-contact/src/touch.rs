@@ -5,9 +5,10 @@ use cad_values::{Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_math::ArcMap;
 use solidcraft_math::prelude::*;
 
-use crate::Layer;
+use crate::pair::{DEPTH, gap};
 use crate::pair::{FlatPair, MetLayers, one_in_other, thickness};
 use crate::segments::{MEET, box_gap, inside, nearest};
+use crate::{Layer, READ};
 
 /// How much further apart than the nearest a pair of features may be and still be named with it
 /// (mm): a part on a part that is not convex may touch it in two places at once.
@@ -55,14 +56,38 @@ pub struct Touch {
     pub b: Feature,
     /// Their nearest points, each in its own body's frame: `gap` apart where the two stand.
     pub at: (Vec3, Vec3),
+    /// Which pieces of the two outlines they are, for [`FlatPair::gap_leaving_out`]: the same at
+    /// every placement of the two parts.
+    pub key: TouchKey,
 }
 
-/// Which piece of a layer a feature is: one of its segments, or the corner where a segment starts.
+/// Which pieces of two outlines a [`Touch`] is between.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TouchKey {
+    along: (usize, usize),
+    layers: (usize, usize),
+    a: Piece,
+    b: Piece,
+}
+
+/// Which piece of a layer a feature is: a segment (an arc with the arcs of its circle that run on
+/// from it, by the first of them), or the corner where a segment starts.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Piece {
     Along(usize),
     Corner(usize),
     Cap,
+}
+
+impl Piece {
+    /// The segments of `layer` the piece is made of, or ends.
+    fn segs(self, layer: &Layer) -> Vec<usize> {
+        match self {
+            Piece::Along(i) => run(layer, i).0,
+            Piece::Corner(k) => layer.around.get(k).map(|n| vec![n.0, k]).unwrap_or_default(),
+            Piece::Cap => Vec::new(),
+        }
+    }
 }
 
 type Key = ((usize, usize), Piece, Piece);
@@ -96,7 +121,9 @@ impl FlatPair<'_> {
             if one_in_other(a, b) {
                 if let Some(p) = within_other(a, b) {
                     let gap = Vec2::new(0.0, down).len();
-                    keep((layers, Piece::Cap, Piece::Cap), self.touch(layers, gap, (Shape::Cap, Shape::Cap), (p, p)));
+                    let touch = self.touch(layers, gap, (Shape::Cap, Shape::Cap), (p, p));
+                    let key = TouchKey { along: self.along, layers, a: Piece::Cap, b: Piece::Cap };
+                    keep((layers, Piece::Cap, Piece::Cap), Touch { key, ..touch });
                 }
                 continue;
             }
@@ -112,7 +139,9 @@ impl FlatPair<'_> {
                         }
                         for (pa, sa) in features(a, i, p) {
                             for (pb, sb) in features(b, j, q) {
-                                keep((layers, pa, pb), self.touch(layers, gap, (sa, sb), (p, q)));
+                                let touch = self.touch(layers, gap, (sa, sb), (p, q));
+                                let key = TouchKey { along: self.along, layers, a: pa, b: pb };
+                                keep((layers, pa, pb), Touch { key, ..touch });
                             }
                         }
                     }
@@ -122,6 +151,78 @@ impl FlatPair<'_> {
         let mut touches: Vec<Touch> = found.into_iter().map(|(_, t)| t).collect();
         touches.sort_by(|x, y| x.gap.total_cmp(&y.gap));
         touches
+    }
+
+    /// [`FlatPair::gap`] with the touches `held` left out: for the layers of one, how near any
+    /// other place of their outlines comes. The places of the outlines within `around` (mm) of where
+    /// a held touch's pieces are nearest, on both parts at once, are left out; the rest of those
+    /// pieces is not (a corner held on an edge still meets it with its other end). For the other
+    /// layers it is [`FlatPair::gap`]'s.
+    pub fn gap_leaving_out(&self, met: &MetLayers, held: &[TouchKey], around: f64) -> f64 {
+        let all = met.is_empty() || met.along != self.along;
+        self.pairs()
+            .filter(|(layers, ..)| all || met.layers.contains(layers))
+            .map(|(layers, a, b)| self.layer_gap(layers, a, b, held, around))
+            .fold(f64::INFINITY, f64::min)
+    }
+
+    /// [`FlatPair::apart_until`] with the touches `held` left out of the gaps at both ends, as
+    /// [`FlatPair::gap_leaving_out`] leaves them out.
+    pub fn apart_until_leaving_out(&self, there: &FlatPair<'_>, met: &MetLayers, travel: f64, held: &[TouchKey], around: f64) -> bool {
+        let over = |top: &Layer, bottom: &Layer| top.lo >= bottom.hi - DEPTH;
+        self.along == there.along
+            && self.pairs().zip(there.pairs()).all(|((layers, a, b), (_, c, d))| {
+                (met.along == self.along && met.layers.contains(&layers))
+                    || (over(a, b) && over(c, d))
+                    || (over(b, a) && over(d, c))
+                    || self.layer_gap(layers, a, b, held, around) + there.layer_gap(layers, c, d, held, around) > travel
+            })
+    }
+
+    /// The gap between two layers of the pair with `held` left out ([`FlatPair::gap_leaving_out`]).
+    fn layer_gap(&self, layers: (usize, usize), a: &Layer, b: &Layer, held: &[TouchKey], around: f64) -> f64 {
+        let here: Vec<&TouchKey> = held.iter().filter(|k| k.along == self.along && k.layers == layers && k.a != Piece::Cap).collect();
+        if here.is_empty() || one_in_other(a, b) {
+            return gap(a, b);
+        }
+        // Where each held touch is now: the nearest points of its pieces.
+        let mut at: Vec<(Vec2, Vec2)> = Vec::new();
+        for key in here {
+            let (on_a, on_b) = (key.a.segs(a), key.b.segs(b));
+            let mut best: Option<(f64, Vec2, Vec2)> = None;
+            for (s, _) in on_a.iter().filter_map(|i| a.segs.get(*i)) {
+                for (t, _) in on_b.iter().filter_map(|j| b.segs.get(*j)) {
+                    for c in nearest(s, t) {
+                        if best.is_none_or(|b| c.0 < b.0) {
+                            best = Some(c);
+                        }
+                    }
+                }
+            }
+            at.extend(best.map(|(_, p, q)| (p, q)));
+        }
+        let left_out = |p: Vec2, q: Vec2| at.iter().any(|(x, y)| p.dist(*x) <= around && q.dist(*y) <= around);
+        // Where an arc runs on into another of its circle, the end of each is no nearest point of the
+        // round unless the other part is straight out from it there.
+        let (seams_a, seams_b) = (seams(a), seams(b));
+        let at_seam = |seams: &[(Vec2, Vec2)], p: Vec2, q: Vec2| {
+            seams
+                .iter()
+                .any(|(at, c)| p.dist(*at) <= MEET && (p - *c).normalized().is_some_and(|r| r.cross(q - p).abs() > MEET.max(1e-9 * q.dist(p))))
+        };
+        let mut across = f64::INFINITY;
+        for (s, x) in &a.segs {
+            for (t, y) in &b.segs {
+                if box_gap(x, y) < across {
+                    for (d, p, q) in nearest(s, t) {
+                        if d < across && !left_out(p, q) && !at_seam(&seams_a, p, q) && !at_seam(&seams_b, q, p) {
+                            across = d;
+                        }
+                    }
+                }
+            }
+        }
+        Vec2::new(across, thickness(a, b).min(0.0)).len()
     }
 
     /// The touch of the layers `(i, j)` `gap` apart at the points `p` and `q` of the shapes, all in
@@ -144,6 +245,7 @@ impl FlatPair<'_> {
         let (own_lo, own_hi) = self.b_levels.get(j).copied().unwrap_or((lo_b, hi_b));
         Touch {
             layers: (i, j),
+            key: TouchKey { along: self.along, layers: (i, j), a: Piece::Cap, b: Piece::Cap },
             gap,
             a: Feature { shape: sa, plane: pa, lo: lo_a, hi: hi_a },
             b: Feature { shape: self.in_b(sb), plane: pb, lo: own_lo, hi: own_hi },
@@ -187,8 +289,66 @@ fn shape_of(s: &Seg2) -> Shape {
     }
 }
 
+/// The segments of `layer` that run on smoothly from its segment `i` round one circle, in order
+/// along the loop (only `i` for a line), and the arc they make together.
+fn run(layer: &Layer, i: usize) -> (Vec<usize>, Shape) {
+    let Some((s, _)) = layer.segs.get(i) else { return (Vec::new(), Shape::Cap) };
+    let Seg2::Arc { center, radius, .. } = *s else { return (vec![i], shape_of(s)) };
+    // The next arc along of the same circle, joined smoothly.
+    let same = |from: usize, to: usize| match (layer.segs.get(from), layer.segs.get(to)) {
+        (Some((x @ Seg2::Arc { center: c0, radius: r0, .. }, _)), Some((y @ Seg2::Arc { center: c, radius: r, .. }, _))) => {
+            let (u, w) = (x.end_tangent(), y.start_tangent());
+            let on = |c: &Vec2, r: f64| c.dist(center) <= READ && (r - radius).abs() <= READ;
+            on(c0, *r0) && on(c, *r) && u.cross(w).det_atan2(u.dot(w)).abs() <= SMOOTH
+        }
+        _ => false,
+    };
+    let mut first = i;
+    for _ in 0..layer.segs.len() {
+        match layer.around.get(first).map(|n| n.0) {
+            Some(before) if before != i && same(before, first) => first = before,
+            _ => break,
+        }
+    }
+    let mut segs = vec![first];
+    let mut last = first;
+    for _ in 0..layer.segs.len() {
+        match layer.around.get(last).map(|n| n.1) {
+            Some(after) if after != first && same(last, after) => {
+                segs.push(after);
+                last = after;
+            }
+            _ => break,
+        }
+    }
+    let sweep: f64 = segs.iter().filter_map(|k| layer.segs.get(*k)).map(|(s, _)| if let Seg2::Arc { sweep, .. } = *s { sweep } else { 0.0 }).sum();
+    let start = match layer.segs.get(first) {
+        Some((Seg2::Arc { start, .. }, _)) => *start,
+        _ => 0.0,
+    };
+    (segs, Shape::Arc { center, radius, start, sweep, convex: sweep > 0.0 })
+}
+
+/// Where arcs of `layer` run on into another arc of their circle: the point, and the centre.
+fn seams(layer: &Layer) -> Vec<(Vec2, Vec2)> {
+    (0..layer.segs.len())
+        .filter_map(|i| {
+            let next = layer.around.get(i)?.1;
+            let (segs, _) = run(layer, i);
+            let (arc @ Seg2::Arc { center, .. }, _) = layer.segs.get(i)? else { return None };
+            (next != i && segs.contains(&next)).then(|| (arc.end(), *center))
+        })
+        .collect()
+}
+
+/// Segment `i` of `layer` as a piece: an arc with the arcs of its circle that run on from it.
+fn along(layer: &Layer, i: usize) -> (Piece, Shape) {
+    let (segs, shape) = run(layer, i);
+    (Piece::Along(segs.iter().copied().min().unwrap_or(i)), shape)
+}
+
 /// What of `layer` its segment `i` has at its point `p`: the segment, or, at one of its ends, the
-/// corner there, or both segments that run on smoothly from there.
+/// corner there, or both segments that run on smoothly from there (one, for two arcs of a circle).
 fn features(layer: &Layer, i: usize, p: Vec2) -> Vec<(Piece, Shape)> {
     let Some((s, _)) = layer.segs.get(i) else { return Vec::new() };
     let after = layer.around.get(i).map(|n| n.1);
@@ -201,16 +361,13 @@ fn features(layer: &Layer, i: usize, p: Vec2) -> Vec<(Piece, Shape)> {
     };
     let at = |k: usize| Some((layer.around.get(k)?.0, &layer.segs.get(layer.around.get(k)?.0)?.0, &layer.segs.get(k)?.0));
     let Some((k, (before, into, from))) = corner.and_then(|k| Some((k, at(k)?))) else {
-        return vec![(Piece::Along(i), shape_of(s))];
+        return vec![along(layer, i)];
     };
     let (u, w) = (into.end_tangent(), from.start_tangent());
     let turn = u.cross(w).det_atan2(u.dot(w));
     if turn.abs() > SMOOTH {
         return vec![(Piece::Corner(k), Shape::Corner { at: from.start(), turn })];
     }
-    let mut out = vec![(Piece::Along(before), shape_of(into))];
-    if before != k {
-        out.push((Piece::Along(k), shape_of(from)));
-    }
-    out
+    let (x, y) = (along(layer, before), along(layer, k));
+    if x.0 == y.0 { vec![x] } else { vec![x, y] }
 }

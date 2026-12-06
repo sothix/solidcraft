@@ -508,7 +508,8 @@ fn apply_solution(s: &mut Session, sol: &joints::Solution, adjust_base: bool) {
         // Copied only once the solution writes to it: most solves (each joint `joint.rigid_group`
         // makes, as built) move nothing, and copying the whole design for each made the command
         // quadratic (#28896).
-        if let Some(mut next) = s.doc.with_joint_solution(sol) {
+        let next = if s.place_exactly { s.doc.with_joint_solution_exactly(sol) } else { s.doc.with_joint_solution(sol) };
+        if let Some(mut next) = next {
             #[cfg(test)]
             solve_counts::copied();
             let before = s.doc.occurrences.iter().map(|o| (o.id, o.transform));
@@ -527,8 +528,9 @@ fn apply_solution_in_place(s: &mut Session, sol: &joints::Solution) {
         return;
     }
     let before: Vec<(u64, solidcraft_doc::Mat)> = s.doc.occurrences.iter().map(|o| (o.id, o.transform)).collect();
+    let exactly = s.place_exactly;
     let Some(doc) = std::sync::Arc::get_mut(&mut s.doc) else { return apply_solution(s, sol, false) };
-    if !doc.apply_joint_solution(sol) {
+    if !(if exactly { doc.apply_joint_solution_exactly(sol) } else { doc.apply_joint_solution(sol) }) {
         return;
     }
     let mut occurrences = std::mem::take(&mut doc.occurrences);
@@ -2394,6 +2396,7 @@ fn new_joint_name(s: &Session, p: &Value, kind: JointKind) -> String {
             JointKind::PointOnPlane => "Point_on_plane",
             JointKind::PointOnLine => "Point_on_line",
             JointKind::LineOnPlane => "Line_on_plane",
+            JointKind::PointOnCylinder => "Point_on_cylinder",
         };
         let prefix = format!("{label} Joint");
         let names: std::collections::BTreeSet<_> = s.doc.assembly.joints.iter().map(|j| j.name.as_str()).collect();
@@ -2950,6 +2953,18 @@ pub const MAX_REACH_JOINTS: usize = 1000;
 /// got and what stopped it. A reach that can move nothing is a reply with its `reason`, not an
 /// error.
 fn reach(s: &mut Session, p: &Value) -> Result<Value> {
+    // A reach that slides measures where parts touch to a millionth of a millimetre: the positions it
+    // places are written back past the last digits, not to a solve's own rounding.
+    let slide = bool_(p, "slide").unwrap_or_else(|| solidcraft_geom::env::var_os("CONTACT_SLIDE").is_some_and(|v| v == "1"));
+    let was = s.place_exactly;
+    s.place_exactly = was || slide;
+    let out = reach_placed(s, p);
+    s.place_exactly = was;
+    out
+}
+
+/// [`reach`] with the session placing as it is set to.
+fn reach_placed(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "joint.reach";
     let occ = occurrence_id(s, p.get("occurrence"), cmd)?;
     super::component::mirror::placed_by_mirror(s, occ, cmd)?;
@@ -3053,6 +3068,18 @@ fn reach(s: &mut Session, p: &Value) -> Result<Value> {
         }
         Err(_) => joints::Reached::default(),
     };
+    // Sliding: the touch it stopped on held for the rest of the step (idea 28, off by default).
+    let slide = bool_(p, "slide").unwrap_or_else(|| solidcraft_geom::env::var_os("CONTACT_SLIDE").is_some_and(|v| v == "1"));
+    let mut slid = None;
+    if slide
+        && axis.is_none()
+        && let Some(stop) = stopped_by_contact.clone()
+        && let Some(done) = super::motion::contact_slide::slide(s, &asked, &stop)
+    {
+        stopped_by_contact = done.stop;
+        seeded.extend(done.moved);
+        slid = Some(done.report);
+    }
     // (Not while an axis is turned as well: each joint would trade the point against the turn.)
     if let Some(stop) = stopped_by_contact.as_ref().filter(|_| axis.is_none()) {
         seeded.extend(reach_on_past_a_contact(s, &asked, stop, &reached, bool_(p, "continuous") == Some(true)));
@@ -3129,6 +3156,7 @@ fn reach(s: &mut Session, p: &Value) -> Result<Value> {
         stopped_by_loop: reached.stopped_by_loop.filter(|_| !contact_stopped).and_then(name).map(|j| ReachLoopStop { joint: j.name.clone() }),
         stopped_by_contact,
         reason: r.err(),
+        slid,
         continuous: (bool_(p, "continuous") == Some(true)).then_some(true),
         param_warnings: Vec::new(),
     };
@@ -4676,6 +4704,9 @@ mod reach_tests;
 #[cfg(test)]
 #[path = "joints_relations_tests.rs"]
 mod relations_tests;
+#[cfg(test)]
+#[path = "contact_slide_tests.rs"]
+mod slide_tests;
 /// Capture Position: every moving joint keeps its current values (as the solver places them) as
 /// its captured position. Returns how many joints were captured.
 pub(in crate::cmd) fn capture_values(s: &mut Session) -> usize {

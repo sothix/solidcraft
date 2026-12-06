@@ -716,6 +716,10 @@ pub enum JointKind {
     /// B's z axis lies in A's xy plane (`offset` off it: a cylinder's radius makes it tangent);
     /// B slides on the plane, turns about A's z and about its own axis.
     LineOnPlane,
+    /// B's origin stays `offset` from A's z axis: on a cylinder about it; B goes round it, slides
+    /// along it and turns any way. Not offered where joints are made: a drag holds a touch between
+    /// two round outlines, or a corner on one, with it for one step (it is never in a design).
+    PointOnCylinder,
 }
 
 impl JointKind {
@@ -752,10 +756,11 @@ impl JointKind {
             JointKind::PointOnPlane => &["x", "y", "yaw", "pitch", "roll"],
             JointKind::PointOnLine => &["slide", "yaw", "pitch", "roll"],
             JointKind::LineOnPlane => &["x", "y", "turn", "spin"],
+            JointKind::PointOnCylinder => &["around", "slide", "yaw", "pitch", "roll"],
         }
     }
     pub fn is_angle(self, i: usize) -> bool {
-        matches!(self.dofs().get(i), Some(&("angle" | "yaw" | "pitch" | "roll" | "turn" | "spin")))
+        matches!(self.dofs().get(i), Some(&("angle" | "yaw" | "pitch" | "roll" | "turn" | "spin" | "around")))
     }
     /// A relation that only ties some directions or points (parallel, on a plane…): made where
     /// the parts are, its values start as the nearest that meet it, so B moves no more than it
@@ -769,6 +774,7 @@ impl JointKind {
                 | JointKind::PointOnPlane
                 | JointKind::PointOnLine
                 | JointKind::LineOnPlane
+                | JointKind::PointOnCylinder
         )
     }
 }
@@ -1694,6 +1700,8 @@ pub fn motion(kind: JointKind, q: &[f64]) -> Mat {
         JointKind::PointOnPlane => shift(v(0), v(1), 0.0),
         JointKind::PointOnLine => shift(0.0, 0.0, v(0)),
         JointKind::LineOnPlane => mat_mul(&shift(v(0), v(1), 0.0), &rot_z(v(2))),
+        // Its offset is across, from the axis (`flip_of`).
+        JointKind::PointOnCylinder => mat_mul(&rot_z(v(0)), &shift(0.0, 0.0, v(1))),
     }
 }
 
@@ -1713,6 +1721,7 @@ fn tail(j: &Joint, q: &[f64]) -> Mat {
         JointKind::LineOnPlane => mat_mul(&rot_y(std::f64::consts::FRAC_PI_2), &rot_z(v(3))),
         JointKind::PointOnPlane => turn_zyx(v(2), v(3), v(4)),
         JointKind::PointOnLine => turn_zyx(v(1), v(2), v(3)),
+        JointKind::PointOnCylinder => turn_zyx(v(2), v(3), v(4)),
         _ => IDENTITY,
     }
 }
@@ -2507,7 +2516,12 @@ pub fn flip_of(j: &Joint) -> Mat {
     // An angle relation's `angle` is its tilt (`tail`); a perpendicular one has none.
     let turn = if matches!(j.kind, JointKind::Angle | JointKind::Perpendicular) { 0.0 } else { j.angle };
     let mut m = rot_z(turn);
-    m[3][2] = j.offset;
+    // A point on a cylinder is its radius off the axis, across it.
+    if j.kind == JointKind::PointOnCylinder {
+        m[3][0] = j.offset;
+    } else {
+        m[3][2] = j.offset;
+    }
     let datums = matches!(j.a.snap, Snap::Plane { .. } | Snap::Axis { .. }) && matches!(j.b.snap, Snap::Plane { .. } | Snap::Axis { .. });
     if datums == j.flip { mat_mul(&m, &[[1.0, 0.0, 0.0, 0.0], [0.0, -1.0, 0.0, 0.0], [0.0, 0.0, -1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]) } else { m }
 }
@@ -4930,7 +4944,14 @@ impl Document {
     /// Apply a solution: occurrence transforms (in their parents) for the occurrences it places,
     /// and the values of the joints that moved to close loops. Returns true when something moved.
     pub fn apply_joint_solution(&mut self, sol: &Solution) -> bool {
-        Self::write_joint_solution(self, sol)
+        Self::write_joint_solution(self, sol, placement_moved)
+    }
+
+    /// [`Self::apply_joint_solution`] writing back every placement the solve moves past the last
+    /// digits ([`placement_moved_at_all`]), not only those past a solve's own rounding: for the
+    /// positions a reach that slides places and measures touches on.
+    pub fn apply_joint_solution_exactly(&mut self, sol: &Solution) -> bool {
+        Self::write_joint_solution(self, sol, placement_moved_at_all)
     }
 
     /// A copy of the design with `sol` applied as [`Self::apply_joint_solution`] applies it, or
@@ -4938,10 +4959,16 @@ impl Document {
     /// reads the design as it is, so one that moves nothing copies nothing (#28896).
     pub fn with_joint_solution(&self, sol: &Solution) -> Option<Document> {
         let mut next = std::borrow::Cow::Borrowed(self);
-        Self::write_joint_solution(&mut next, sol).then(|| next.into_owned())
+        Self::write_joint_solution(&mut next, sol, placement_moved).then(|| next.into_owned())
     }
 
-    fn write_joint_solution(doc: &mut impl SolutionTarget, sol: &Solution) -> bool {
+    /// [`Self::with_joint_solution`] writing back as [`Self::apply_joint_solution_exactly`] does.
+    pub fn with_joint_solution_exactly(&self, sol: &Solution) -> Option<Document> {
+        let mut next = std::borrow::Cow::Borrowed(self);
+        Self::write_joint_solution(&mut next, sol, placement_moved_at_all).then(|| next.into_owned())
+    }
+
+    fn write_joint_solution(doc: &mut impl SolutionTarget, sol: &Solution, moved: fn(&Mat, &Mat) -> bool) -> bool {
         // Joints and occurrences are indexed once (the first of each id, as a search finds):
         // searching them for each of a large design's thousands of values and occurrences took
         // 20 ms on every change to the design.
@@ -4992,7 +5019,7 @@ impl Document {
             };
             let Some(local) = mat_inverse(&pw).map(|inv| mat_mul(&inv, world)) else { continue };
             let at = occurrence_at.get(occ).copied();
-            let moves = at.and_then(|i| occurrences.get(i)).is_some_and(|o| placement_moved(&o.transform, &local));
+            let moves = at.and_then(|i| occurrences.get(i)).is_some_and(|o| moved(&o.transform, &local));
             if moves && let Some(o) = at.and_then(|i| doc.write().occurrences.get_mut(i)) {
                 // A placement composed of rounded ones is stored as the exact rotation nearest
                 // it, as one placement must be for the design to open again.
@@ -5164,6 +5191,14 @@ pub const SOLVED_PLACEMENT_RAD: f64 = CONFLICT_RAD / 4.0;
 pub fn placement_moved(a: &Mat, b: &Mat) -> bool {
     let (dt, da) = mismatch(a, b);
     dt > SOLVED_PLACEMENT_MM || da > SOLVED_PLACEMENT_RAD
+}
+
+/// Whether `b` places a part elsewhere than `a` past the last digits (1e-9 mm, 1e-10 rad): what a
+/// check that measures where parts touch to a millionth of a millimetre must see placed, where
+/// [`placement_moved`] keeps a solve's own rounding. For the positions a reach that slides places.
+pub fn placement_moved_at_all(a: &Mat, b: &Mat) -> bool {
+    let (dt, da) = mismatch(a, b);
+    dt > 1e-9 || da > 1e-10
 }
 
 /// Placement parameters derived by [`keep_in_place_params`] so that an edited joint holds both
@@ -5426,6 +5461,7 @@ pub fn keep_in_place_params(
             let spin = det::atan2(r_rem[0][1], r_rem[0][0]);
             (flip, [0.0, 0.0], snap_zero(p.z), 0.0, vec![snap_zero(p.x), snap_zero(p.y), snap_zero(wrap_pi(turn)), snap_zero(wrap_pi(spin))])
         }
+        JointKind::PointOnCylinder => return Err(format!("{}: a point on a cylinder is not kept in place", j.name)),
     };
     if forbids_lateral && offset_xy != [0.0, 0.0] && offset_xy[0].det_hypot(offset_xy[1]) <= POS_TOL {
         offset_xy = [0.0, 0.0];

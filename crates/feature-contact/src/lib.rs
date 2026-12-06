@@ -19,7 +19,7 @@ mod segments;
 mod touch;
 
 pub use pair::{FlatPair, MetLayers};
-pub use touch::{Feature, SAME_GAP, Shape, Touch};
+pub use touch::{Feature, SAME_GAP, Shape, Touch, TouchKey};
 
 use cad_values::{Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel::{Body, FaceSurface, face_surface, plane_section_regions};

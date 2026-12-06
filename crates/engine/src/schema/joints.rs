@@ -3102,6 +3102,12 @@ pub struct ReachParams {
     /// Default: false.
     #[serde(default)]
     pub continuous: Option<bool>,
+    /// With contact sets on: where a flat part stops against another, hold the touch for the step
+    /// and slide along it, pushing what it touches, instead of stopping (an arc or a corner on an
+    /// edge or an arc). Default: false, or true with the environment variable
+    /// `SOLIDCRAFT_CONTACT_SLIDE=1`.
+    #[serde(default)]
+    pub slide: Option<bool>,
 }
 
 fn reach_required(schema: &mut Schema) {
@@ -3128,7 +3134,19 @@ impl<'de> Deserialize<'de> for ReachParams {
         let axis = reach_vector(&m, "axis", true)?;
         let joints = given(&m, "joints", JointKeyList::read)?;
         let from = given(&m, "from", ReachStarts::read)?;
-        Ok(ReachParams { occurrence, path, point, at, z, axis, joints, from, quiet: flag(&m, "quiet")?, continuous: flag(&m, "continuous")? })
+        Ok(ReachParams {
+            occurrence,
+            path,
+            point,
+            at,
+            z,
+            axis,
+            joints,
+            from,
+            quiet: flag(&m, "quiet")?,
+            continuous: flag(&m, "continuous")?,
+            slide: flag(&m, "slide")?,
+        })
     }
 }
 
@@ -3151,6 +3169,39 @@ pub struct LimitStop {
     pub value: Option<String>,
     /// Which limit.
     pub limit: LimitSide,
+}
+
+/// A touch a reach held while it slid: two flat parts kept as far apart as they were.
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+pub struct HeldTouch {
+    /// The part with the edge or the round the other slides on.
+    pub a: String,
+    /// The part whose round or corner slides on it.
+    pub b: String,
+    /// What of `a`: `edge` or `arc` (`concave` for a hole's wall).
+    pub on: String,
+    /// What of `b`: `arc`, `concave` or `corner`.
+    pub by: String,
+    /// The distance held (mm): from `a`'s edge, or between the centres, of `b`'s centre or corner.
+    pub distance: f64,
+}
+
+/// How a reach slid along touches (`slide`).
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+pub struct SlideReport {
+    /// The touches it held, in the order it met them.
+    pub held: Vec<HeldTouch>,
+    /// The two parts where a held touch ran off the end of an edge or an arc: it stopped there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_by_feature_end: Option<[String; 2]>,
+    /// The two parts whose touch, held with the others, left nothing free to move: it stopped
+    /// where they met.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nothing_left_free: Option<[String; 2]>,
+    /// The two parts whose held touch, closing a loop of joints, stopped it short of the target
+    /// (the mechanism can go no further with them touching).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_by_held_loop: Option<[String; 2]>,
 }
 
 /// The closed loop that stopped a reach.
@@ -3201,6 +3252,10 @@ pub struct ReachResult {
     /// Why nothing can move. Left out when the reach worked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// With `slide`: the touches held while it slid, and what ended the slide. Left out when it
+    /// did not slide.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slid: Option<SlideReport>,
     /// True for a `continuous` call; left out otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub continuous: Option<bool>,

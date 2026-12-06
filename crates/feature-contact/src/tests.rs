@@ -938,3 +938,56 @@ fn touches_agree_with_the_gap() {
     assert!(asked > 100, "{asked}");
     eprintln!("{asked} placements, {several} with more than one touch");
 }
+
+/// A disc whose outline is two arcs, touched where they join: one touch, the whole circle.
+#[test]
+fn touches_take_the_arcs_of_one_circle_as_one() {
+    let v = Vec2::new;
+    let halves = Loop2 {
+        segs: vec![
+            Seg2::Arc { center: v(0.0, 0.0), radius: 2.0, start: FRAC_PI_2, sweep: PI },
+            Seg2::Arc { center: v(0.0, 0.0), radius: 2.0, start: FRAC_PI_2 + PI, sweep: PI },
+        ],
+    };
+    let bar = plate(rect(0.0, 0.0, 10.0, 4.0), Vec::new(), 0.0, 1.0);
+    let (_, t) = touches_of(&bar, &IDENTITY, &plate(halves, Vec::new(), 0.0, 1.0), &shift(4.3, -2.0 - G, 0.0));
+    assert_eq!(t.len(), 1, "{t:?}");
+    assert!(matches!(t[0].b.shape, Shape::Arc { sweep, convex: true, .. } if (sweep.abs() - TAU).abs() < 1e-9), "{t:?}");
+}
+
+/// A held touch left out of the gap: the disc in the notch measures to the far wall; a corner held
+/// on an edge still meets it with the square's other corner.
+#[test]
+fn a_held_touch_is_left_out_of_the_gap() {
+    let v = Vec2::new;
+    let none = MetLayers::default();
+    let notched = Loop2::polygon(&[v(0.0, 0.0), v(10.0, 0.0), v(10.0, 4.0), v(6.0, 4.0), v(6.0, 1.0), v(4.0, 1.0), v(4.0, 4.0), v(0.0, 4.0)]);
+    let part = plate(notched, Vec::new(), 0.0, 1.0);
+    let disc = round(0.0, 0.0, 0.9, 0.0, 1.0);
+    let at_a = turned(Vec3::ZERO, 0.0, 0.4);
+    let centre = placed(&at_a, Vec3::new(4.9005, 2.5, 0.0));
+    let at_b = shift(centre.x, centre.y, 0.0);
+    let (gap, t) = touches_of(&part, &at_a, &disc, &at_b);
+    assert!((gap - 5e-4).abs() < 1e-9 && t.len() == 1, "{t:?}");
+    let (oa, ob) = (outlines(&part), outlines(&disc));
+    let pair = FlatPair::new(&oa, &at_a, &ob, &at_b).expect("flat");
+    let left = pair.gap_leaving_out(&none, &[t[0].key], 0.1);
+    assert!((left - 0.1995).abs() < 1e-9, "{left}");
+    assert_eq!(pair.gap_leaving_out(&none, &[], 0.1).to_bits(), gap.to_bits());
+    // The held touch moved along: still left out, and the gaps on the way leave room.
+    let further = shift(centre.x - 0.01 * 0.4f64.det_sin(), centre.y + 0.01 * 0.4f64.det_cos(), 0.0);
+    let there = FlatPair::new(&oa, &at_a, &ob, &further).expect("flat");
+    assert!((there.gap_leaving_out(&none, &[t[0].key], 0.1) - 0.1995).abs() < 1e-9);
+    assert!(pair.apart_until_leaving_out(&there, &none, 0.3, &[t[0].key], 0.1));
+    assert!(!pair.apart_until_leaving_out(&there, &none, 0.4, &[t[0].key], 0.1));
+    assert!(!pair.apart_until(&there, &none, 0.3), "with the touch, there is no room");
+    let bar = plate(rect(0.0, 0.0, 10.0, 4.0), Vec::new(), 0.0, 1.0);
+    for (turn, other) in [(30.0, 1.0), (1.0, 2.0 * 1f64.to_radians().det_sin())] {
+        let (square, at) = square_at(Vec3::new(5.0, 4.0 + G, 0.0), f64::to_radians(turn));
+        let (_, t) = touches_of(&bar, &IDENTITY, &square, &at);
+        let (oa, ob) = (outlines(&bar), outlines(&square));
+        let pair = FlatPair::new(&oa, &IDENTITY, &ob, &at).expect("flat");
+        let left = pair.gap_leaving_out(&none, &[t[0].key], 0.1);
+        assert!((left - (other + G)).abs() < 1e-9, "turned {turn}: {left}");
+    }
+}

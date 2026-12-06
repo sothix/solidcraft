@@ -11,7 +11,7 @@ use std::sync::{Arc, OnceLock};
 
 use solidcraft_doc::joints;
 use solidcraft_doc::{Document, IDENTITY, Mat, apply_point, mat_mul};
-use solidcraft_feature_contact::{FlatPair, MetLayers, Outline, outlines};
+use solidcraft_feature_contact::{FlatPair, MetLayers, Outline, Touch, TouchKey, outlines};
 use solidcraft_geom::{Aabb3, Bvh, Mesh};
 use solidcraft_kernel::api::record::Vec3;
 
@@ -238,6 +238,11 @@ pub(super) struct ContactGeometry {
     step: f64,
     /// What [`ContactGeometry::depth`] last measured for each pair of bodies, and where.
     measured: Measured,
+    /// Touches a drag holds for one step (`contact_slide`), by the pair of bodies they are between,
+    /// and how far round each the gaps leave them out: closing in on another contact of those two
+    /// parts measures past them. None but in a drag that slides.
+    held: Vec<((usize, usize), Vec<TouchKey>)>,
+    around: f64,
 }
 
 /// How deep two bodies (by index) were last measured passing into each other, with the frames
@@ -472,11 +477,18 @@ impl ContactGeometry {
     /// them: bodies under different members of one set.
     pub(super) fn of_sets(s: &Session, sets: &[Vec<u64>]) -> Result<Self> {
         if sets.is_empty() {
-            return Ok(Self { bodies: Vec::new(), pairs: Vec::new(), step: f64::INFINITY, measured: Measured::default() });
+            return Ok(Self {
+                bodies: Vec::new(),
+                pairs: Vec::new(),
+                step: f64::INFINITY,
+                measured: Measured::default(),
+                held: Vec::new(),
+                around: 0.0,
+            });
         }
         let mut step = f64::INFINITY;
         let bodies = bodies_under(s, &sets.iter().flatten().copied().collect(), &mut step, BodySetup::Sweep)?;
-        let mut out = Self { bodies, pairs: Vec::new(), step, measured: Measured::default() };
+        let mut out = Self { bodies, pairs: Vec::new(), step, measured: Measured::default(), held: Vec::new(), around: 0.0 };
         let name = |id| s.doc.occurrences.iter().find(|o| o.id == id).map(|o| o.name.clone()).unwrap_or_default();
         let mut pairs = BTreeSet::new();
         for set in sets {
@@ -547,7 +559,14 @@ impl ContactGeometry {
     pub(super) fn take_pairs(&mut self, take: impl Fn(&MemberKey, &MemberKey) -> bool) -> ContactGeometry {
         let (taken, kept) = std::mem::take(&mut self.pairs).into_iter().partition(|(_, _, a, b)| take(&a.0, &b.0));
         self.pairs = kept;
-        ContactGeometry { bodies: self.bodies.clone(), pairs: taken, step: self.step, measured: Measured::default() }
+        ContactGeometry {
+            bodies: self.bodies.clone(),
+            pairs: taken,
+            step: self.step,
+            measured: Measured::default(),
+            held: self.held.clone(),
+            around: self.around,
+        }
     }
 
     /// The diagonal of the box the bodies fill in `s`: past it, a part moving in a straight
@@ -752,6 +771,44 @@ impl ContactGeometry {
         if spent.compared > MAX_COMPARED { None } else { pair.overlap(self.touch_band()) }
     }
 
+    /// The touches held between the two bodies, if any.
+    fn held_of(&self, bodies: (usize, usize)) -> Option<&[TouchKey]> {
+        self.held.iter().find(|(b, _)| *b == bodies).map(|(_, keys)| keys.as_slice())
+    }
+
+    /// Holds `held` touches between pairs of bodies for the gaps measured from now on, each left
+    /// out `around` (mm) round where it is ([`FlatPair::gap_leaving_out`]).
+    pub(super) fn hold(&mut self, held: Vec<((usize, usize), Vec<TouchKey>)>, around: f64) {
+        (self.held, self.around) = (held, around);
+    }
+
+    /// The pairs of bodies of the two set members named `a` and `b` (either way round), as
+    /// [`ContactGeometry::frames`] numbers the bodies.
+    pub(super) fn bodies_of(&self, a: &str, b: &str) -> Vec<(usize, usize)> {
+        let named = |x: &Member, y: &Member| (x.1 == a && y.1 == b) || (x.1 == b && y.1 == a);
+        self.pairs.iter().filter(|(_, _, x, y)| named(x, y)).map(|(i, j, ..)| (*i, *j)).collect()
+    }
+
+    /// Where two flat bodies come nearest where `frames` has them ([`FlatPair::touches`]), and
+    /// their gap; `None` when they are not flat parts along one direction there.
+    pub(super) fn touches(&self, bodies: (usize, usize), frames: &[Mat]) -> Option<(f64, Vec<Touch>)> {
+        let pair = self.flat_pair(bodies, frames)?;
+        let none = MetLayers::default();
+        Some((pair.gap(&none), pair.touches(&none)))
+    }
+
+    /// The occurrence path body `i` is placed through, and the nth of the bodies on that path it
+    /// is: what names it in another geometry of the same design.
+    pub(super) fn body_name(&self, i: usize) -> Option<(Vec<u64>, usize)> {
+        let body = self.bodies.get(i)?;
+        Some((body.path.clone(), self.bodies.iter().take(i).filter(|b| b.path == body.path).count()))
+    }
+
+    /// The body [`ContactGeometry::body_name`] names.
+    pub(super) fn body_named(&self, (path, nth): &(Vec<u64>, usize)) -> Option<usize> {
+        self.bodies.iter().enumerate().filter(|(_, b)| b.path == *path).nth(*nth).map(|(i, _)| i)
+    }
+
     /// Whether the bodies of `watched` stay clear of each other all the way from where `from` places
     /// them to where `to` does, where they are clear too. Flat parts only: the layers `hits` names, and
     /// bodies that are not flat at either end, are measured by [`ContactGeometry::gap`].
@@ -760,7 +817,12 @@ impl ContactGeometry {
         for pair in watched {
             let (Some(a), Some(b)) = (self.flat_pair(*pair, from), self.flat_pair(*pair, to)) else { continue };
             let met = hits.iter().filter(|h| h.bodies == *pair).find_map(|h| h.met.as_ref()).unwrap_or(&none);
-            if !a.apart_until(&b, met, self.travel_of(*pair, from, to)?) {
+            let travel = self.travel_of(*pair, from, to)?;
+            let apart = match self.held_of(*pair) {
+                Some(held) => a.apart_until_leaving_out(&b, met, travel, held, self.around),
+                None => a.apart_until(&b, met, travel),
+            };
+            if !apart {
                 return Ok(false);
             }
         }
@@ -784,7 +846,10 @@ impl ContactGeometry {
             if let Some(met) = &pair.met
                 && let Some(flat) = self.flat_pair(pair.bodies, frames)
             {
-                least = least.min(flat.gap(met));
+                least = least.min(match self.held_of(pair.bodies) {
+                    Some(held) => flat.gap_leaving_out(met, held, self.around),
+                    None => flat.gap(met),
+                });
                 continue;
             }
             let (pa, pb) = (self.placed_body(a, frames, &mut placed)?, self.placed_body(b, frames, &mut placed)?);
@@ -900,6 +965,8 @@ impl ContactGeometry {
             pairs: self.pairs.get(i).cloned().into_iter().collect(),
             step: self.step,
             measured: Measured::default(),
+            held: self.held.clone(),
+            around: self.around,
         }
     }
 

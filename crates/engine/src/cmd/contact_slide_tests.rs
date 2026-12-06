@@ -1,0 +1,380 @@
+//! `joint.reach` with `slide` on the two-arm probe of idea 28 (research `touch-joint/gen.py`): a jaw
+//! J whose round sleeve pushes a handle H along H's straight edge, or pushes H's round catch, each
+//! on its own hinge. The angles H turns to are worked out by hand here, from the distance the reply
+//! says it held.
+
+use cad_geom::det::DetMath;
+use serde_json::Value;
+use solidcraft_derive::json;
+use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::record::Vec3;
+
+use super::tests::{place, run};
+use crate::Session;
+
+const G: f64 = 0.001;
+const RS: f64 = 5.0;
+const RC: f64 = 4.0;
+/// J's hinge, H's hinge, the sleeve's and the catch's centres at the build, and H's edge (x).
+const A: (f64, f64) = (40.0, -40.0);
+const B: (f64, f64) = (49.001, 30.0);
+const S0: (f64, f64) = (40.0, 0.0);
+const K0: (f64, f64) = (49.001, -6.0);
+const FACE_X: f64 = 45.001;
+
+/// What the probe has besides J and H.
+#[derive(Clone, Copy, PartialEq)]
+enum Extra {
+    None,
+    /// A grounded pin r 2 just right of H's right edge (a contact set of its own with H).
+    Stop,
+    /// A bump r 1 on J's sleeve, 1.001 from H's edge.
+    Bump,
+    /// A pin r 2 on top of J's sleeve (z 4..8), in a round pocket r 3 of a plate Cup (z 4.5..8) fixed
+    /// to H, 0.001 from the pocket's wall on +x; J and Cup are the only contact set.
+    Cup,
+}
+
+/// The centre of Cup's pocket, in H's (and Cup's) build frame, and the pocket's and the pin's radii.
+const POCKET: (f64, f64) = (39.001, 0.0);
+const RP: f64 = 3.0;
+const RPIN: f64 = 2.0;
+
+fn probe(extra: Extra) -> Session {
+    let mut s = Session::default();
+    let r = |s: &mut Session, cmd: &str, p: Value| {
+        run(s, cmd, p);
+    };
+    r(&mut s, "component.create", json!({"name": "Base"}));
+    r(&mut s, "solid.box", json!({"length": 120, "width": 110, "height": 4, "corner": [-20, -60, -10], "operation": "new", "body_name": "BaseB"}));
+    r(&mut s, "component.activate", json!({"component": 0}));
+    r(&mut s, "occurrence.ground", json!({"occurrence": "Base:1", "grounded": true}));
+    r(&mut s, "component.create", json!({"name": "J"}));
+    r(&mut s, "solid.box", json!({"length": 8, "width": 40, "height": 4, "corner": [36, -40, 0], "operation": "new", "body_name": "JawB"}));
+    let join = |x: f64, y: f64, radius: f64, body: &str| json!({"radius": radius, "height": 4, "base": [x, y, 0], "axis": [0, 0, 1], "operation": "join", "targets": [body]});
+    r(&mut s, "solid.cylinder", join(40.0, -40.0, 4.0, "JawB"));
+    r(&mut s, "solid.cylinder", join(S0.0, S0.1, RS, "JawB"));
+    if extra == Extra::Bump {
+        r(&mut s, "solid.cylinder", join(43.0, 4.5, 1.0, "JawB"));
+    }
+    if extra == Extra::Cup {
+        r(
+            &mut s,
+            "solid.cylinder",
+            json!({"radius": RPIN, "height": 4, "base": [S0.0, S0.1, 4], "axis": [0, 0, 1], "operation": "join", "targets": ["JawB"]}),
+        );
+    }
+    r(&mut s, "component.activate", json!({"component": 0}));
+    r(&mut s, "component.create", json!({"name": "H"}));
+    r(&mut s, "solid.box", json!({"length": 8, "width": 40, "height": 4, "corner": [FACE_X, -6, 0], "operation": "new", "body_name": "HandleB"}));
+    r(&mut s, "solid.cylinder", join(K0.0, K0.1, RC, "HandleB"));
+    r(&mut s, "component.activate", json!({"component": 0}));
+    if extra == Extra::Stop {
+        r(&mut s, "component.create", json!({"name": "Stop"}));
+        r(
+            &mut s,
+            "solid.cylinder",
+            json!({"radius": 2, "height": 4, "base": [55.002, 10, 0], "axis": [0, 0, 1], "operation": "new", "body_name": "StopB"}),
+        );
+        r(&mut s, "component.activate", json!({"component": 0}));
+        r(&mut s, "occurrence.ground", json!({"occurrence": "Stop:1", "grounded": true}));
+    }
+    if extra == Extra::Cup {
+        r(&mut s, "component.create", json!({"name": "Cup"}));
+        r(&mut s, "solid.box", json!({"length": 18, "width": 16, "height": 3.5, "corner": [30, -8, 4.5], "operation": "new", "body_name": "CupB"}));
+        r(
+            &mut s,
+            "solid.cylinder",
+            json!({"radius": RP, "height": 3.5, "base": [POCKET.0, POCKET.1, 4.5], "axis": [0, 0, 1], "operation": "cut", "targets": ["CupB"]}),
+        );
+        r(&mut s, "component.activate", json!({"component": 0}));
+    }
+    let hinge = |b: &str, (x, y): (f64, f64), name: &str| json!({"type": "revolute", "a": "Base", "b": b, "at": {"occurrence": "Base", "point": [x, y, 0], "z": [0, 0, 1]}, "name": name});
+    r(&mut s, "joint.as_built", hinge("J", A, "HJ"));
+    r(&mut s, "joint.as_built", hinge("H", B, "HH"));
+    if extra == Extra::Cup {
+        r(&mut s, "joint.as_built", json!({"type": "rigid", "a": "H", "b": "Cup", "name": "HC"}));
+        r(&mut s, "contact.create", json!({"occurrences": ["J", "Cup"], "name": "JC"}));
+    } else {
+        r(&mut s, "contact.create", json!({"occurrences": ["J", "H"], "name": "JH"}));
+    }
+    if extra == Extra::Stop {
+        r(&mut s, "contact.create", json!({"occurrences": ["H", "Stop"], "name": "HS"}));
+    }
+    r(&mut s, "contact.enable_sets", json!({"enabled": true}));
+    s
+}
+
+fn rot((x, y): (f64, f64), (ox, oy): (f64, f64), deg: f64) -> (f64, f64) {
+    let (sn, c) = deg.to_radians().det_sin_cos();
+    let (dx, dy) = (x - ox, y - oy);
+    (ox + dx * c - dy * sn, oy + dx * sn + dy * c)
+}
+
+fn sleeve(tj: f64) -> (f64, f64) {
+    rot(S0, A, tj)
+}
+
+/// The sleeve centre's distance from H's edge plane (positive on the sleeve's side), J at `tj`° and
+/// H at `th`°.
+fn face_dist(tj: f64, th: f64) -> f64 {
+    let n = (-th.to_radians().det_cos(), -th.to_radians().det_sin());
+    let (c, p) = (sleeve(tj), rot((FACE_X, 0.0), B, th));
+    (c.0 - p.0) * n.0 + (c.1 - p.1) * n.1
+}
+
+/// Where the sleeve's foot on H's edge is, as H's own y (the edge runs from y -6 up).
+fn contact_along(tj: f64, th: f64) -> f64 {
+    rot(sleeve(tj), B, -th).1
+}
+
+fn bisect(f: impl Fn(f64) -> f64, mut lo: f64, mut hi: f64) -> f64 {
+    let low = f(lo) > 0.0;
+    for _ in 0..200 {
+        let mid = 0.5 * (lo + hi);
+        if (f(mid) > 0.0) == low {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    0.5 * (lo + hi)
+}
+
+/// H's angle keeping the sleeve centre `d` off its edge plane, J at `tj`.
+fn th_edge(tj: f64, d: f64) -> f64 {
+    bisect(|th| face_dist(tj, th) - d, -60.0, 60.0)
+}
+
+/// H's angle with the catch `d` from the sleeve, J at `tj`, on the branch nearest `near`.
+fn th_catch(tj: f64, d: f64, near: f64) -> f64 {
+    th_round(tj, K0, d, near)
+}
+
+/// H's angle with its point `k` (build frame) `d` from the sleeve centre, J at `tj`, on the branch
+/// nearest `near`.
+fn th_round(tj: f64, k: (f64, f64), d: f64, near: f64) -> f64 {
+    let f = |th: f64| {
+        let (a, b) = (sleeve(tj), rot(k, B, th));
+        (a.0 - b.0).det_hypot(a.1 - b.1) - d
+    };
+    let mut best = f64::NAN;
+    for k in -900..300 {
+        let lo = f64::from(k) / 10.0;
+        if (f(lo) > 0.0) != (f(lo + 0.1) > 0.0) {
+            let r = bisect(f, lo, lo + 0.1);
+            if best.is_nan() || (r - near).abs() < (best - near).abs() {
+                best = r;
+            }
+        }
+    }
+    best
+}
+
+/// A joint's value in degrees, as joint.list gives it.
+fn value(s: &mut Session, joint: &str) -> f64 {
+    let l = run(s, "joint.list", json!({"quiet": true}));
+    l["joints"]
+        .as_array()
+        .and_then(|js| js.iter().find(|j| j["name"] == joint))
+        .map_or(f64::NAN, |j| j["values"][0]["value"].as_f64().unwrap_or(f64::NAN))
+}
+
+/// `joint.reach` of the sleeve centre to where J at `tj`° has it, with `extra` params.
+fn reach(s: &mut Session, tj: f64, extra: Value) -> Value {
+    let at = place(s, "J", Vec3::new(S0.0, S0.1, 2.0));
+    let to = sleeve(tj);
+    let mut p = json!({"occurrence": "J", "at": [at.x, at.y, at.z], "point": [to.0, to.1, 2.0]});
+    if let (Some(p), Some(extra)) = (p.as_object_mut(), extra.as_object()) {
+        p.extend(extra.clone());
+    }
+    run(s, "joint.reach", p)
+}
+
+/// Nothing of any contact set passes into anything, by the full check.
+fn clear(s: &mut Session) {
+    let c = run(s, "contact.check", json!({}));
+    assert_eq!(c["collisions"].as_array().map(Vec::len), Some(0), "{c}");
+}
+
+/// The distance of `occ`'s point `p` from H's straight edge `x` (H's own), the side away from H's material
+/// positive when `left`.
+fn from_edge(s: &Session, occ: &str, p: (f64, f64), x: f64, left: bool) -> f64 {
+    let c = place(s, occ, Vec3::new(p.0, p.1, 0.0));
+    let (a, b) = (place(s, "H", Vec3::new(x, 0.0, 0.0)), place(s, "H", Vec3::new(x, 10.0, 0.0)));
+    let (u, w) = (b - a, c - a);
+    let side = (u.x * w.y - u.y * w.x) / u.len();
+    if left { side } else { -side }
+}
+
+fn held(r: &Value) -> &Vec<Value> {
+    r["slid"]["held"].as_array().unwrap_or_else(|| panic!("no touch held: {r}"))
+}
+
+#[test]
+fn the_hand_values_are_the_probes() {
+    assert!((th_edge(-20.0, RS + G) - 24.169061).abs() < 1e-6);
+    assert!((th_catch(20.0, RS + RC + G, -24.6) - -22.40752869753635).abs() < 1e-9);
+}
+
+#[test]
+fn a_sleeve_slides_on_the_edge_pushing_the_handle() {
+    let mut s = probe(Extra::None);
+    for tj in [-4.0, -8.0, -12.0, -16.0, -20.0] {
+        let r = reach(&mut s, tj, json!({"slide": true}));
+        assert_eq!(r["reached"], true, "{tj}: {r}");
+        assert!(r.get("stopped_by_contact").is_none_or(Value::is_null), "{tj}: {r}");
+        let h = held(&r);
+        assert_eq!(h.len(), 1, "{r}");
+        assert_eq!((h[0]["on"].as_str(), h[0]["by"].as_str()), (Some("edge"), Some("arc")), "{r}");
+        let d = h[0]["distance"].as_f64().unwrap_or(f64::NAN);
+        // What `touches` measures where it stopped: the radius and a gap in the touch band.
+        assert!(d > RS && d < RS + 1e-3, "{d}");
+        // J where it was sent, H where the held distance has it, and the distance as held.
+        let (hj, hh) = (value(&mut s, "HJ"), value(&mut s, "HH"));
+        assert!((hj - tj).abs() < 1e-6, "{hj}");
+        assert!((hh - th_edge(hj, d)).abs() < 1e-5, "{tj}: H at {hh}, by hand {}", th_edge(hj, d));
+        assert!((from_edge(&s, "J", S0, FACE_X, true) - d).abs() < 1e-6);
+        clear(&mut s);
+    }
+    // Against the hand value for the probe's own gap: the held gap only moves it a little.
+    let hh = value(&mut s, "HH");
+    assert!((hh - 24.169061).abs() < 0.05, "{hh}");
+}
+
+#[test]
+fn a_sleeve_pushes_the_round_catch() {
+    let mut s = probe(Extra::None);
+    let tj2 = 22.0;
+    let th2 = th_catch(tj2, RS + RC + G, -24.6);
+    run(&mut s, "contact.enable_sets", json!({"enabled": false}));
+    run(&mut s, "joint.drive", json!({"joint": "HJ", "value": tj2}));
+    run(&mut s, "joint.drive", json!({"joint": "HH", "value": th2}));
+    run(&mut s, "contact.enable_sets", json!({"enabled": true}));
+    clear(&mut s);
+    for tj in [21.0, 20.0] {
+        let before = value(&mut s, "HH");
+        let r = reach(&mut s, tj, json!({"slide": true}));
+        assert_eq!(r["reached"], true, "{tj}: {r}");
+        let h = held(&r);
+        assert_eq!((h[0]["on"].as_str(), h[0]["by"].as_str()), (Some("arc"), Some("arc")), "{r}");
+        let d = h[0]["distance"].as_f64().unwrap_or(f64::NAN);
+        assert!(d > RS + RC && d < RS + RC + 1e-3, "{d}");
+        let (hj, hh) = (value(&mut s, "HJ"), value(&mut s, "HH"));
+        assert!((hj - tj).abs() < 1e-6, "{hj}");
+        let hand = th_catch(hj, d, before);
+        assert!((hh - hand).abs() < 1e-5, "{tj}: H at {hh}, by hand {hand}");
+        let (a, b) = (place(&s, "J", Vec3::new(S0.0, S0.1, 0.0)), place(&s, "H", Vec3::new(K0.0, K0.1, 0.0)));
+        assert!((a.dist(b) - d).abs() < 1e-6);
+        clear(&mut s);
+    }
+}
+
+#[test]
+fn away_from_contact_sliding_changes_nothing() {
+    for tj in [5.0, -0.0001] {
+        let (mut on, mut off) = (probe(Extra::None), probe(Extra::None));
+        let r_on = reach(&mut on, tj, json!({"slide": true}));
+        let r_off = reach(&mut off, tj, json!({}));
+        assert_eq!(r_on, r_off);
+        assert!(r_on.get("slid").is_none(), "{r_on}");
+    }
+}
+
+#[test]
+fn with_sliding_off_the_reply_is_as_without_the_switch() {
+    let (mut a, mut b) = (probe(Extra::None), probe(Extra::None));
+    let (ra, rb) = (reach(&mut a, -8.0, json!({})), reach(&mut b, -8.0, json!({"slide": false})));
+    assert!(ra["stopped_by_contact"].is_object(), "{ra}");
+    assert_eq!(ra, rb);
+    assert_eq!(serde_json::to_string(&ra).ok(), serde_json::to_string(&rb).ok());
+    assert!(ra.get("slid").is_none(), "{ra}");
+}
+
+#[test]
+fn a_slide_stops_where_the_edge_ends() {
+    let mut s = probe(Extra::None);
+    let r = reach(&mut s, -35.0, json!({"slide": true}));
+    assert_eq!(r["reached"], false, "{r}");
+    let ends = r["slid"]["stopped_by_feature_end"].as_array().map(|n| n.iter().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>());
+    assert_eq!(ends.as_ref().map(Vec::len), Some(2), "{r}");
+    assert!(r["stopped_by_contact"].is_object(), "{r}");
+    let d = held(&r)[0]["distance"].as_f64().unwrap_or(f64::NAN);
+    // Where the foot of the sleeve reaches the end of the edge (H's y -6), by hand.
+    let end = bisect(|tj| contact_along(tj, th_edge(tj, d)) + 6.0, -25.0, -35.0);
+    let hj = value(&mut s, "HJ");
+    assert!((hj - end).abs() < 1e-4, "stopped at {hj}, the edge ends at {end}");
+    clear(&mut s);
+    // The next step goes on from there into nothing.
+    let next = reach(&mut s, -35.0, json!({"slide": true}));
+    clear(&mut s);
+    assert!(value(&mut s, "HJ") <= hj + 1e-9, "{next}");
+}
+
+#[test]
+fn a_slide_stops_where_nothing_is_left_free() {
+    let mut s = probe(Extra::Stop);
+    let r = reach(&mut s, -20.0, json!({"slide": true}));
+    assert_eq!(r["reached"], false, "{r}");
+    let free = &r["slid"]["nothing_left_free"];
+    let names: Vec<&str> = free.as_array().map(|n| n.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+    assert!(names.len() == 2 && names.iter().any(|n| n.starts_with("Stop")) && names.iter().any(|n| n.starts_with('H')), "{r}");
+    assert!(r["stopped_by_contact"].is_object(), "{r}");
+    // H stopped against the pin, the sleeve still against H's edge.
+    let pin = from_edge(&s, "Stop", (55.002, 10.0), 53.001, false);
+    assert!(pin > 2.0 && pin < 2.0 + 1e-3, "{pin}");
+    let sleeve_gap = from_edge(&s, "J", S0, FACE_X, true) - RS;
+    assert!(sleeve_gap > 0.0 && sleeve_gap < 1e-3, "{sleeve_gap}");
+    assert!(value(&mut s, "HH") > 0.0);
+    clear(&mut s);
+}
+
+#[test]
+fn a_second_touch_of_the_parts_held_stops_the_slide() {
+    let mut s = probe(Extra::Bump);
+    let r = reach(&mut s, -20.0, json!({"slide": true}));
+    assert_eq!(r["reached"], false, "{r}");
+    assert_eq!(held(&r).len(), 1, "{r}");
+    let stop = &r["stopped_by_contact"];
+    assert!(stop.is_object() && r["slid"].get("stopped_by_feature_end").is_none(), "{r}");
+    // The bump met H's edge, the sleeve still on it.
+    let bump = from_edge(&s, "J", (43.0, 4.5), FACE_X, true) - 1.0;
+    assert!(bump > 0.0 && bump < 1e-3, "{bump}");
+    let d = held(&r)[0]["distance"].as_f64().unwrap_or(f64::NAN);
+    assert!((from_edge(&s, "J", S0, FACE_X, true) - d).abs() < 1e-6);
+    let hj = value(&mut s, "HJ");
+    assert!(hj < -1.0 && hj > -20.0, "{hj}");
+    clear(&mut s);
+}
+
+#[test]
+fn a_pin_slides_round_inside_a_pocket() {
+    let mut s = probe(Extra::Cup);
+    clear(&mut s);
+    for tj in [-2.0, -3.5, -5.0] {
+        let before = value(&mut s, "HH");
+        let r = reach(&mut s, tj, json!({"slide": true}));
+        assert_eq!(r["reached"], true, "{tj}: {r}");
+        let h = held(&r);
+        assert_eq!((h[0]["on"].as_str(), h[0]["by"].as_str()), (Some("concave"), Some("arc")), "{r}");
+        // Convex in concave: the centres are the pocket's radius less the pin's less the gap apart.
+        let d = h[0]["distance"].as_f64().unwrap_or(f64::NAN);
+        assert!(d < RP - RPIN && d > RP - RPIN - 1e-3, "{d}");
+        let (hj, hh) = (value(&mut s, "HJ"), value(&mut s, "HH"));
+        assert!((hj - tj).abs() < 1e-6, "{hj}");
+        let hand = th_round(hj, POCKET, d, before);
+        assert!((hh - hand).abs() < 1e-5, "{tj}: H at {hh}, by hand {hand}");
+        assert!(hh > before, "{hh}");
+        let (a, b) = (place(&s, "J", Vec3::new(S0.0, S0.1, 0.0)), place(&s, "H", Vec3::new(POCKET.0, POCKET.1, 0.0)));
+        assert!((a.dist(b) - d).abs() < 1e-6);
+        clear(&mut s);
+    }
+    // From about -5.6 the pin is further from H's hinge than the pocket lets it be: the hold's loop
+    // can't close past there, and that stops it.
+    let r = reach(&mut s, -8.0, json!({"slide": true}));
+    assert_eq!(r["reached"], false, "{r}");
+    assert!(r["slid"]["stopped_by_held_loop"].is_array() && r["stopped_by_contact"].is_object(), "{r}");
+    let hj = value(&mut s, "HJ");
+    assert!(hj < -5.0 && hj > -6.0, "{hj}");
+    clear(&mut s);
+}

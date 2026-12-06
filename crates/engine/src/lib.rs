@@ -1520,6 +1520,10 @@ pub struct Session {
     stop: solidcraft_kernel::Stop,
     /// A copy of a design ([`Session::scratch`]), sharing its token.
     pub(crate) is_copy: bool,
+    /// Joint solves write back every placement they move past the last digits, not only those past
+    /// a solve's own rounding ([`solidcraft_doc::joints::placement_moved_at_all`]): set for a reach
+    /// that slides, whose touches are measured to a millionth of a millimetre; kept by its copies.
+    pub(crate) place_exactly: bool,
     /// A design's refresh shows its results without waiting for the SMLib checks of its last
     /// features ([`Session::set_background_checks`]). Never a copy's.
     background_checks: bool,
@@ -2403,6 +2407,7 @@ impl Session {
         let mut session = Session {
             stop: Default::default(),
             is_copy: false,
+            place_exactly: false,
             background_checks: false,
             defer_edit_refresh: false,
             deferred_edits: Vec::new(),
@@ -5926,6 +5931,7 @@ impl Session {
         Session {
             stop: self.stop.clone(),
             is_copy: true,
+            place_exactly: self.place_exactly,
             forms_prototype: self.forms_prototype.clone(),
             background_checks: false,
             defer_edit_refresh: false,
@@ -6169,6 +6175,7 @@ impl Session {
         Session {
             stop: self.stop.clone(),
             is_copy: true,
+            place_exactly: false,
             forms_prototype: None,
             background_checks: false,
             defer_edit_refresh: false,

@@ -11,7 +11,7 @@ use crate::{Layer, Outline, PARALLEL, READ, parallel};
 /// intersections find no shared volume in a contact less deep than about this. Parts placed touching,
 /// a rounding error into each other, have to stay touching: a drive that starts in an overlap is let
 /// out of it unchecked.
-const DEPTH: f64 = 2e-5;
+pub(crate) const DEPTH: f64 = 2e-5;
 /// Pairs with more segments to compare are left to the solids.
 const MAX_COMPARED: usize = 1 << 20;
 
@@ -176,7 +176,7 @@ pub(crate) fn overlap(a: &Layer, b: &Layer, touch: f64) -> Option<bool> {
 }
 
 /// The distance between two layers that are clear of each other.
-fn gap(a: &Layer, b: &Layer) -> f64 {
+pub(crate) fn gap(a: &Layer, b: &Layer) -> f64 {
     // One over the other, however far it is to the edge: parts resting on each other may have
     // thicknesses that overlap by a rounding error.
     let across = if one_in_other(a, b) { 0.0 } else { boundary_distance(a, b) };

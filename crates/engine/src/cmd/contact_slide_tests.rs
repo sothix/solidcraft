@@ -33,6 +33,9 @@ enum Extra {
     /// A pin r 2 on top of J's sleeve (z 4..8), in a round pocket r 3 of a plate Cup (z 4.5..8) fixed
     /// to H, 0.001 from the pocket's wall on +x; J and Cup are the only contact set.
     Cup,
+    /// The probe mirrored in y, J's arm 6 wide (x 36..42): clear of H's catch while the sleeve rides
+    /// round it onto H's edge, the catch's round met before the edge it runs on into.
+    Mirror,
 }
 
 /// The centre of Cup's pocket, in H's (and Cup's) build frame, and the pocket's and the pin's radii.
@@ -50,8 +53,17 @@ fn probe(extra: Extra) -> Session {
     r(&mut s, "component.activate", json!({"component": 0}));
     r(&mut s, "occurrence.ground", json!({"occurrence": "Base:1", "grounded": true}));
     r(&mut s, "component.create", json!({"name": "J"}));
-    r(&mut s, "solid.box", json!({"length": 8, "width": 40, "height": 4, "corner": [36, -40, 0], "operation": "new", "body_name": "JawB"}));
-    let join = |x: f64, y: f64, radius: f64, body: &str| json!({"radius": radius, "height": 4, "base": [x, y, 0], "axis": [0, 0, 1], "operation": "join", "targets": [body]});
+    let mirror = extra == Extra::Mirror;
+    // y, and a box's lower y with its width, in the probe as built.
+    let my = |y: f64| if mirror { -y } else { y };
+    let low = |y: f64, w: f64| if mirror { -(y + w) } else { y };
+    let arm = if mirror { 6 } else { 8 };
+    r(
+        &mut s,
+        "solid.box",
+        json!({"length": arm, "width": 40, "height": 4, "corner": [36, low(-40.0, 40.0), 0], "operation": "new", "body_name": "JawB"}),
+    );
+    let join = |x: f64, y: f64, radius: f64, body: &str| json!({"radius": radius, "height": 4, "base": [x, my(y), 0], "axis": [0, 0, 1], "operation": "join", "targets": [body]});
     r(&mut s, "solid.cylinder", join(40.0, -40.0, 4.0, "JawB"));
     r(&mut s, "solid.cylinder", join(S0.0, S0.1, RS, "JawB"));
     if extra == Extra::Bump {
@@ -66,7 +78,11 @@ fn probe(extra: Extra) -> Session {
     }
     r(&mut s, "component.activate", json!({"component": 0}));
     r(&mut s, "component.create", json!({"name": "H"}));
-    r(&mut s, "solid.box", json!({"length": 8, "width": 40, "height": 4, "corner": [FACE_X, -6, 0], "operation": "new", "body_name": "HandleB"}));
+    r(
+        &mut s,
+        "solid.box",
+        json!({"length": 8, "width": 40, "height": 4, "corner": [FACE_X, low(-6.0, 40.0), 0], "operation": "new", "body_name": "HandleB"}),
+    );
     r(&mut s, "solid.cylinder", join(K0.0, K0.1, RC, "HandleB"));
     r(&mut s, "component.activate", json!({"component": 0}));
     if extra == Extra::Stop {
@@ -89,7 +105,7 @@ fn probe(extra: Extra) -> Session {
         );
         r(&mut s, "component.activate", json!({"component": 0}));
     }
-    let hinge = |b: &str, (x, y): (f64, f64), name: &str| json!({"type": "revolute", "a": "Base", "b": b, "at": {"occurrence": "Base", "point": [x, y, 0], "z": [0, 0, 1]}, "name": name});
+    let hinge = |b: &str, (x, y): (f64, f64), name: &str| json!({"type": "revolute", "a": "Base", "b": b, "at": {"occurrence": "Base", "point": [x, my(y), 0], "z": [0, 0, 1]}, "name": name});
     r(&mut s, "joint.as_built", hinge("J", A, "HJ"));
     r(&mut s, "joint.as_built", hinge("H", B, "HH"));
     if extra == Extra::Cup {
@@ -268,6 +284,47 @@ fn a_sleeve_pushes_the_round_catch() {
         assert!((a.dist(b) - d).abs() < 1e-6);
         clear(&mut s);
     }
+}
+
+#[test]
+fn a_slide_goes_on_from_a_round_onto_the_edge_it_runs_into() {
+    // Mirrored, J and H turn the other way: at -tj and -th where the probe has tj and th.
+    let mut s = probe(Extra::Mirror);
+    let tj2 = 22.0;
+    let mut th = th_catch(tj2, RS + RC + G, -24.6);
+    run(&mut s, "contact.enable_sets", json!({"enabled": false}));
+    run(&mut s, "joint.drive", json!({"joint": "HJ", "value": -tj2}));
+    run(&mut s, "joint.drive", json!({"joint": "HH", "value": -th}));
+    run(&mut s, "contact.enable_sets", json!({"enabled": true}));
+    clear(&mut s);
+    let mut kinds = Vec::new();
+    for tj in [21.0, 19.0, 17.0, 15.0, 13.0, 11.0] {
+        let at = place(&s, "J", Vec3::new(S0.0, S0.1, 2.0));
+        let to = sleeve(tj);
+        let r = run(&mut s, "joint.reach", json!({"occurrence": "J", "at": [at.x, at.y, at.z], "point": [to.0, -to.1, 2.0], "slide": true}));
+        clear(&mut s);
+        let h = held(&r);
+        let (on, d) = (h[0]["on"].as_str().unwrap_or_default().to_string(), h[0]["distance"].as_f64().unwrap_or(f64::NAN));
+        let (hj, hh) = (-value(&mut s, "HJ"), -value(&mut s, "HH"));
+        // On the catch the centres are held apart; on the edge the sleeve's centre is held off it.
+        let hand = if on == "arc" { th_catch(hj, d, th) } else { th_edge(hj, d) };
+        assert!((hh - hand).abs() < 1e-5, "{tj}: H at {hh}, by hand {hand}: {r}");
+        th = hh;
+        if r["slid"].get("stopped_by_feature_end").is_some() {
+            // Where the catch runs into the edge (H's own -x from its centre), short of the target.
+            assert_eq!(r["reached"], false, "{r}");
+            let k = place(&s, "H", Vec3::new(K0.0, -K0.1, 0.0));
+            let c = place(&s, "J", Vec3::new(S0.0, S0.1, 0.0));
+            let x = place(&s, "H", Vec3::new(K0.0 - 1.0, -K0.1, 0.0)) - k;
+            assert!(((c - k).normalized().map_or(0.0, |u| u.dot(x)) - 1.0).abs() < 1e-6, "{r}");
+            kinds.push("end".to_string());
+        } else {
+            assert_eq!(r["reached"], true, "{tj}: {r}");
+            assert!((hj - tj).abs() < 1e-6, "{hj}");
+            kinds.push(on);
+        }
+    }
+    assert_eq!(kinds, ["arc", "arc", "arc", "end", "edge", "edge"], "{kinds:?}");
 }
 
 #[test]

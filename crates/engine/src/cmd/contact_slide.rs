@@ -29,6 +29,9 @@ use crate::{EngineError, Session};
 
 /// The halvings that find where a held touch ran off its feature, between two positions checked.
 pub(super) const END_STEPS: usize = 30;
+/// Where a held touch runs off its feature this near the start of a drive (a fraction of it), it
+/// has not got anywhere: the halvings that find the end stop a little past where it starts.
+const AT_START: f64 = 1e-6;
 /// How many times one step holds the touches it stops on and goes on.
 const ROUNDS: usize = 3;
 /// How far past its ends (mm on an edge, rad round an arc) a held point still counts as on it.
@@ -343,21 +346,24 @@ fn slide_from(s: &mut Session, asked: &joints::Reach, stop: &ContactStop) -> Opt
             break;
         };
         // Where two features of a part run on smoothly into each other at the touch, either may be the
-        // one it goes on along: the first that gets anywhere.
+        // one it goes on along: the first that gets anywhere. One gets nowhere where it runs off its
+        // feature where the step starts, or where holding it can't be driven at all.
         let mut pick = vec![0; groups.len()];
         let (now, done) = loop {
             let mut now = held.clone();
             now.extend(groups.iter().zip(&pick).filter_map(|(g, k)| g.get(*k).cloned()));
-            let done = drive(s, asked, &mut now, &geometry, &frames, band)?;
-            if let Trial::Driven { feature_end: Some((at, off)), .. } = &done
-                && *at <= 0.0
-                && let Some(g) = off.checked_sub(held.len())
-                && pick.get(g).is_some_and(|k| k + 1 < groups[g].len())
-            {
+            let done = drive(s, asked, &mut now, &geometry, &frames, band);
+            let other = |g: &usize| pick.get(*g).is_some_and(|k| k + 1 < groups[*g].len());
+            let nowhere = match &done {
+                Some(Trial::Driven { feature_end: Some((at, off)), .. }) if *at <= AT_START => off.checked_sub(held.len()).filter(other),
+                None => (0..groups.len()).find(other),
+                _ => None,
+            };
+            if let Some(g) = nowhere {
                 pick[g] += 1;
                 continue;
             }
-            break (now, done);
+            break (now, done?);
         };
         let Trial::Driven { t, stopped, feature_end, held_loop } = done else {
             report.nothing_left_free = Some([stop.a.clone(), stop.b.clone()]);

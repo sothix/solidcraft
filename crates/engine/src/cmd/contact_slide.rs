@@ -309,10 +309,14 @@ pub(crate) struct Slid {
 /// After a reach stopped on `stop` (where `s` stands): holds the touch and goes on toward `asked`
 /// ([`self`]). `None`, and `s` as it was, when it can't: the reach stands as it stopped.
 pub(crate) fn slide(s: &mut Session, asked: &joints::Reach, stop: &ContactStop) -> Option<Slid> {
-    let start = s.doc.clone();
+    // A round that went back to the design placed it with the design's own solve, which also moves
+    // the shown moves that follow the parts it moved (#25873): they go back with the design. Where
+    // it slides, the rounds' solves compose those moves one after the other, as one solve from where
+    // the step stopped to where it ends would.
+    let start = (s.doc.clone(), s.pending_moves.clone(), s.exploded.clone(), s.pending_move_records.clone());
     let slid = slide_from(s, asked, stop);
     if slid.is_none() {
-        s.doc = start;
+        (s.doc, s.pending_moves, s.exploded, s.pending_move_records) = start;
     }
     slid
 }

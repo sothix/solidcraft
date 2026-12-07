@@ -332,7 +332,8 @@ pub(crate) fn slide(s: &mut Session, asked: &joints::Reach, stop: &ContactStop) 
 
 fn slide_from(s: &mut Session, asked: &joints::Reach, stop: &ContactStop) -> Option<Slid> {
     let mut held: Vec<Hold> = Vec::new();
-    let mut report = SlideReport { held: Vec::new(), stopped_by_feature_end: None, nothing_left_free: None, stopped_by_held_loop: None };
+    let mut report =
+        SlideReport { held: Vec::new(), stopped_by_feature_end: None, nothing_left_free: None, stopped_by_held_loop: None, followed_curve: None };
     let mut stop = stop.clone();
     let mut last = Some(stop.clone());
     let mut moved = BTreeSet::new();
@@ -525,6 +526,23 @@ fn drive(s: &Session, asked: &joints::Reach, holds: &mut [Hold], geometry: &Cont
     Some(Trial::Driven { t: Box::new(t), stopped, feature_end, held_loop })
 }
 
+/// A touch a reach that followed a contact curve held, as a slide reports it: `touch` of the bodies
+/// `pair` (as [`ContactGeometry::body_name`] names them, `touch.a` on the first), measured where
+/// `frames` of `geometry` has them. `None` for a touch a slide does not hold.
+pub(super) fn held_touch(s: &Session, geometry: &ContactGeometry, frames: &[Mat], touch: &Touch, pair: (BodyName, BodyName)) -> Option<HeldTouch> {
+    let name = |b: &BodyName| -> Option<String> {
+        let [occ] = b.0.as_slice() else { return None };
+        s.doc.occurrences.iter().find(|o| o.id == *occ).map(|o| o.name.clone())
+    };
+    let (a, b) = (name(&pair.0)?, name(&pair.1)?);
+    let h = Hold::of(touch, pair, (&a, &b))?;
+    let (on, by) = (frames.get(geometry.body_named(&h.on)?)?, frames.get(geometry.body_named(&h.by)?)?);
+    let distance = h.measure(on, by)?.0;
+    let mut report = h.report;
+    report.distance = distance;
+    Some(report)
+}
+
 /// Gives up on sliding (`None`); a test run says why.
 fn no<T>(why: &str) -> Option<T> {
     #[cfg(test)]
@@ -534,7 +552,7 @@ fn no<T>(why: &str) -> Option<T> {
 }
 
 /// Whether two lists of [`super::positions`] of one design place everything alike.
-fn same_places(a: &[(String, Mat)], b: &[(String, Mat)]) -> bool {
+pub(super) fn same_places(a: &[(String, Mat)], b: &[(String, Mat)]) -> bool {
     a.len() == b.len()
         && a.iter().zip(b).all(|((x, m), (y, n))| x == y && m.iter().flatten().zip(n.iter().flatten()).all(|(p, q)| (p - q).abs() <= SAME_PLACE))
 }

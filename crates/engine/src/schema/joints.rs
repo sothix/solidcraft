@@ -3202,6 +3202,10 @@ pub struct SlideReport {
     /// (the mechanism can go no further with them touching).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stopped_by_held_loop: Option<[String; 2]>,
+    /// True where the step followed the stored contact curve of the touch instead of driving into
+    /// it; left out otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub followed_curve: Option<bool>,
 }
 
 /// The closed loop that stopped a reach.

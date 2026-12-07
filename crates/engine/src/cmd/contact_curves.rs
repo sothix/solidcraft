@@ -148,6 +148,9 @@ pub(crate) struct Rig<'a> {
     open: (Vec<u64>, Vec<u64>),
     pub(crate) placements: usize,
     pub(crate) target: f64,
+    /// Values stored before the rig's own at every placement (not held): the other values a drag
+    /// moves, so the parts they place stand where the step leaves them.
+    extra: Vec<(u64, Vec<f64>)>,
 }
 
 /// What a placement shows of the pair.
@@ -161,7 +164,16 @@ pub(crate) enum At {
 
 impl<'a> Rig<'a> {
     pub(crate) fn new(ground: &'a Ground, s: &Session, pair: &Pair, coords: &[Coord]) -> Result<Rig<'a>, Uncovered> {
-        let mut geo = ContactGeometry::new(s).map_err(|_| Uncovered::NotAPair)?;
+        Self::new_in(ground, s, pair, coords, None)
+    }
+
+    /// [`Rig::new`] with the contact geometry of the whole design made already (`all`, of `s` as it
+    /// stands): its pairs of the two are taken from a copy, not laid out again.
+    pub(super) fn new_in(ground: &'a Ground, s: &Session, pair: &Pair, coords: &[Coord], all: Option<&ContactGeometry>) -> Result<Rig<'a>, Uncovered> {
+        let mut geo = match all {
+            Some(all) => all.clone(),
+            None => ContactGeometry::new(s).map_err(|_| Uncovered::NotAPair)?,
+        };
         geo.keep_pairs(|x, y| match (x, y) {
             (MemberKey::Occurrence(x), MemberKey::Occurrence(y)) => (*x == pair.a && *y == pair.b) || (*x == pair.b && *y == pair.a),
             _ => false,
@@ -175,11 +187,34 @@ impl<'a> Rig<'a> {
         let held = coords.iter().zip(&from).map(|(c, v)| (*c, *v)).collect();
         let prepared = joints::Prepared::new(&ground.base, &ground.state, &ground.held_contents);
         let target = TARGET_BANDS * geo.touch_band();
-        let mut rig = Rig { ground, prepared, t: Session { place_exactly: true, ..s.scratch() }, coords: coords.to_vec(), from, held, geo, bodies, open: Default::default(), placements: 0, target };
+        let mut rig = Rig {
+            ground,
+            prepared,
+            t: Session { place_exactly: true, ..s.scratch() },
+            coords: coords.to_vec(),
+            from,
+            held,
+            geo,
+            bodies,
+            open: Default::default(),
+            placements: 0,
+            target,
+            extra: Vec::new(),
+        };
         let from = rig.from.clone();
         let sol = rig.solve(&from);
         rig.open = (sol.conflicts.iter().map(|c| c.0).collect(), sol.errors.iter().map(|e| e.0).collect());
         Ok(rig)
+    }
+
+    /// Stores `extra` (joint, values) at every placement from now on, before the rig's own values.
+    pub(crate) fn set_extra(&mut self, extra: Vec<(u64, Vec<f64>)>) {
+        self.extra = extra;
+    }
+
+    /// The copy of the session the rig places.
+    pub(crate) fn session(&self) -> &Session {
+        &self.t
     }
 
     fn solve(&mut self, values: &[f64]) -> joints::Solution {
@@ -195,6 +230,12 @@ impl<'a> Rig<'a> {
             o.transform = from.transform;
         }
         let mut stored: Vec<(u64, Vec<f64>)> = Vec::new();
+        for (id, q) in &self.extra {
+            if let Some(j) = doc.assembly.joints.iter_mut().find(|j| j.id == *id) {
+                j.values.clone_from(q);
+                stored.push((*id, q.clone()));
+            }
+        }
         for (&(id, i), v) in self.coords.iter().zip(values) {
             if let Some(j) = doc.assembly.joints.iter_mut().find(|j| j.id == id) {
                 if j.values.len() <= i {
@@ -741,8 +782,13 @@ impl Curve {
     /// The curve of `pair` in `coords` (moving the pair `scale` mm per unit), from the place at the
     /// target gap nearest the values `at`, across the curve.
     pub(crate) fn start(s: &Session, pair: &Pair, coords: [Coord; 2], scale: [f64; 2], at: [f64; 2]) -> Result<Curve, Uncovered> {
+        Self::start_in(s, pair, coords, scale, at, None)
+    }
+
+    /// [`Curve::start`] with the design's contact geometry made already ([`Rig::new_in`]).
+    pub(super) fn start_in(s: &Session, pair: &Pair, coords: [Coord; 2], scale: [f64; 2], at: [f64; 2], all: Option<&ContactGeometry>) -> Result<Curve, Uncovered> {
         let ground = Ground::of(s);
-        let mut rig = Rig::new(&ground, s, pair, &coords)?;
+        let mut rig = Rig::new_in(&ground, s, pair, &coords, all)?;
         let sc = Scaled { scale, target: rig.target };
         match rig.gap_at(&at) {
             Some(At::Clear(_)) => {}
@@ -1357,6 +1403,46 @@ pub(crate) fn limits_of(doc: &Document, coords: &[Coord; 2]) -> [Option<(f64, f6
     })
 }
 
+/// The joint values of the design that move on their own, in the order of its joints: each value of
+/// a joint that is neither rigid nor suppressed, set by no motion link or expression, which moves with
+/// those taken before it held (its loops closing round them, as a drive closes them). A drag that
+/// slides may move any of them, a touch held closing a loop through the two parts it holds, so these
+/// are the values asked which move a pair ([`motions`]). `None` where the design's solve is not laid
+/// out once ([`joints::Prepared`]).
+pub(crate) fn free_values(s: &Session) -> Option<Vec<Coord>> {
+    let ground = Ground::of(s);
+    let asm = &ground.base.assembly;
+    let linked: std::collections::BTreeSet<Coord> = asm.links.iter().map(|l| (l.b, l.ib)).collect();
+    let mut prepared = joints::Prepared::new(&ground.base, &ground.state, &ground.held_contents)?;
+    let start = prepared.solve(&[], &joints::Held::new())?;
+    let (open, failed): (Vec<u64>, Vec<u64>) = (start.conflicts.iter().map(|c| c.0).collect(), start.errors.iter().map(|e| e.0).collect());
+    let value = |&(id, i): &Coord| asm.joints.iter().find(|j| j.id == id).and_then(|j| j.values.get(i).copied()).unwrap_or(0.0);
+    let mut out: Vec<Coord> = Vec::new();
+    for j in asm.joints.iter().filter(|j| !j.suppressed && j.kind != joints::JointKind::Rigid) {
+        for i in 0..j.kind.dofs().len() {
+            if linked.contains(&(j.id, i)) || j.exprs.values.get(i).is_some_and(Option::is_some) {
+                continue;
+            }
+            let mut held: joints::Held = out.iter().map(|c| (*c, value(c))).collect();
+            held.insert((j.id, i), value(&(j.id, i)));
+            let moves = [PROBE, -PROBE].into_iter().any(|by| {
+                let mut q = j.values.clone();
+                if q.len() <= i {
+                    q.resize(i + 1, 0.0);
+                }
+                q[i] += by;
+                prepared
+                    .solve(&[(j.id, q)], &held)
+                    .is_some_and(|sol| sol.conflicts.iter().all(|c| open.contains(&c.0)) && sol.errors.iter().all(|e| failed.contains(&e.0)))
+            });
+            if moves {
+                out.push((j.id, i));
+            }
+        }
+    }
+    Some(out)
+}
+
 /// Which of `candidates` move the pair against each other where `s` stands, and how far (mm per
 /// unit: rad or mm).
 #[derive(Clone, Debug)]
@@ -1370,8 +1456,13 @@ pub(crate) struct Motions {
 /// Two that move it the same way are refused ([`Uncovered::Dependent`]): one curve can't be drawn in
 /// them. So are parts that are not flat. A candidate whose move opens a loop either way does not move.
 pub(crate) fn motions(s: &Session, pair: &Pair, candidates: &[Coord]) -> Result<Motions, Uncovered> {
+    motions_in(s, pair, candidates, None)
+}
+
+/// [`motions`] with the design's contact geometry made already ([`Rig::new_in`]).
+pub(super) fn motions_in(s: &Session, pair: &Pair, candidates: &[Coord], all: Option<&ContactGeometry>) -> Result<Motions, Uncovered> {
     let ground = Ground::of(s);
-    let mut rig = Rig::new(&ground, s, pair, candidates)?;
+    let mut rig = Rig::new_in(&ground, s, pair, candidates, all)?;
     let from = rig.from.clone();
     rig.place(&from);
     let f0 = rig.frames().ok_or(Uncovered::NotAPair)?;
@@ -1600,7 +1691,9 @@ impl Entry {
 }
 
 /// The curves and stops a session has built (never saved, never undone): what a drag can follow.
-/// Thrown away when the design changes in anything but joint values and limits ([`fingerprint`]).
+/// Kept by the design they were built for ([`fingerprint`]: all of it but joint values and limits),
+/// so one built before an edit is not found after it, and the memory cap ([`MAX_BYTES`]) lets the
+/// least used go.
 #[derive(Default)]
 pub(crate) struct ContactCurves {
     entries: Vec<Entry>,
@@ -1635,13 +1728,26 @@ impl ContactCurves {
     /// moves): found among those built, or built (for a curve, only its start: [`Curve::extend`]
     /// builds it). A curve is the one through the place at the target gap nearest where `s` stands.
     pub(crate) fn find_or_start(&mut self, s: &Session, stop: &ContactStop, candidates: &[Coord]) -> Result<usize, Uncovered> {
-        let fingerprint = fingerprint(s);
-        self.forget_stale(fingerprint);
+        self.find_or_start_in(s, stop, candidates, fingerprint(s), None)
+    }
+
+    /// [`ContactCurves::find_or_start`] for the design of `fingerprint` ([`fingerprint`] of `s`),
+    /// with its contact geometry made already ([`Rig::new_in`]). What was built for other designs is
+    /// kept (a copy of the design tried with a change does not throw away the design's own): the
+    /// memory cap ([`MAX_BYTES`]) lets the least used go.
+    pub(super) fn find_or_start_in(
+        &mut self,
+        s: &Session,
+        stop: &ContactStop,
+        candidates: &[Coord],
+        fingerprint: u64,
+        all: Option<&ContactGeometry>,
+    ) -> Result<usize, Uncovered> {
         let pair = Pair::named(s, &stop.a, &stop.b).ok_or(Uncovered::NotAPair)?;
-        let found = motions(s, &pair, candidates)?;
+        let found = motions_in(s, &pair, candidates, all)?;
         let coords: Vec<Coord> = found.moving.iter().map(|(c, _)| *c).collect();
         let key = pair.key();
-        let same = |e: &Entry| e.pair == key && e.coords == coords;
+        let same = |e: &Entry| e.fingerprint == fingerprint && e.pair == key && e.coords == coords;
         let kind = match found.moving.as_slice() {
             [] => match self.entries.iter().position(|e| same(e) && matches!(e.kind, Kind::Never)) {
                 Some(i) => return self.touched(i),
@@ -1653,7 +1759,7 @@ impl ContactCurves {
             },
             [(p, sp), (q, sq)] => {
                 let value = |&(id, i): &Coord| s.doc.assembly.joints.iter().find(|j| j.id == id).and_then(|j| j.values.get(i).copied()).unwrap_or(0.0);
-                let curve = Curve::start(s, &pair, [*p, *q], [*sp, *sq], [value(p), value(q)])?;
+                let curve = Curve::start_in(s, &pair, [*p, *q], [*sp, *sq], [value(p), value(q)], all)?;
                 let seed = curve.nodes.front().map_or([f64::NAN; 2], |n| n.at);
                 let on = self.entries.iter().position(|e| {
                     same(e) && matches!(&e.kind, Kind::Curve(c) if c.near(seed) <= ON_CURVE)
@@ -1665,7 +1771,7 @@ impl ContactCurves {
             }
             more => return Err(Uncovered::MoreThanTwo(more.len())),
         };
-        let reference = reference(s, &pair, &coords, None);
+        let reference = reference(s, &pair, &coords, None, all);
         self.clock += 1;
         self.entries.push(Entry { pair: key, coords, fingerprint, reference, kind, used: self.clock });
         self.keep_within(MAX_BYTES);
@@ -1693,8 +1799,13 @@ impl ContactCurves {
     /// entry was built, at the values it was built at (one placement): a joint value that is not one
     /// of the entry's and moves the pair, which the fingerprint leaves out, shows here.
     pub(crate) fn verify(&self, s: &Session, i: usize) -> bool {
+        self.verify_in(s, i, fingerprint(s), None)
+    }
+
+    /// [`ContactCurves::verify`] for the design of `fingerprint`, its contact geometry made already.
+    pub(super) fn verify_in(&self, s: &Session, i: usize, fingerprint: u64, all: Option<&ContactGeometry>) -> bool {
         let Some(e) = self.entries.get(i) else { return false };
-        if e.fingerprint != fingerprint(s) {
+        if e.fingerprint != fingerprint {
             return false;
         }
         let Some(r) = &e.reference else { return true };
@@ -1703,14 +1814,20 @@ impl ContactCurves {
             Kind::Stops(st) => st.pair.clone(),
             Kind::Never => return true,
         };
-        reference(s, &pair, &e.coords, Some(&r.at)).is_some_and(|now| now.pose.iter().flatten().zip(r.pose.iter().flatten()).all(|(a, b)| (a - b).abs() <= 1e-9))
+        reference(s, &pair, &e.coords, Some(&r.at), all)
+            .is_some_and(|now| now.pose.iter().flatten().zip(r.pose.iter().flatten()).all(|(a, b)| (a - b).abs() <= 1e-9))
+    }
+
+    /// The entry built for the design of `fingerprint` for the pair `pair` in `coords`.
+    pub(crate) fn find(&self, fingerprint: u64, pair: (u64, u64), coords: &[Coord]) -> Option<usize> {
+        self.entries.iter().position(|e| e.fingerprint == fingerprint && e.pair == pair && e.coords == coords)
     }
 }
 
 /// Where the pair stands with `coords` at `at` (where `s` has them when `None`).
-fn reference(s: &Session, pair: &Pair, coords: &[Coord], at: Option<&[f64]>) -> Option<Reference> {
+fn reference(s: &Session, pair: &Pair, coords: &[Coord], at: Option<&[f64]>, all: Option<&ContactGeometry>) -> Option<Reference> {
     let ground = Ground::of(s);
-    let mut rig = Rig::new(&ground, s, pair, coords).ok()?;
+    let mut rig = Rig::new_in(&ground, s, pair, coords, all).ok()?;
     let at = at.map_or_else(|| rig.from.clone(), <[f64]>::to_vec);
     if !rig.place(&at) {
         return None;

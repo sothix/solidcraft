@@ -2952,6 +2952,19 @@ pub const MAX_REACH_JOINTS: usize = 1000;
 /// as it can to a point in the world, with `z` its axis turned that way too, and says how near it
 /// got and what stopped it. A reach that can move nothing is a reply with its `reason`, not an
 /// error.
+/// A reach's values driven to with contact sets on, as joint.drive moves them: where it stopped on a
+/// contact, if it did.
+fn drive_rest(s: &mut Session, x: &joints::Reached, cmd: &str) -> Result<Option<ContactStop>> {
+    let want: Vec<(u64, Vec<f64>)> = x.values.iter().map(|(id, q)| (*id, q.clone())).collect();
+    let (out, _) = super::motion::drive_with_contact(s, &want, &BTreeSet::new())?;
+    out.get("stopped_by_contact")
+        .filter(|v| v.is_object())
+        .cloned()
+        .map(serde_json::from_value::<ContactStop>)
+        .transpose()
+        .map_err(|e| bad(cmd, e.to_string()))
+}
+
 fn reach(s: &mut Session, p: &Value) -> Result<Value> {
     // A reach that slides measures where parts touch to a millionth of a millimetre: the positions it
     // places are written back past the last digits, not to a solve's own rounding.
@@ -3037,22 +3050,40 @@ fn reach_placed(s: &mut Session, p: &Value) -> Result<Value> {
     let asked = joints::Reach { occurrence: occ, point: at, to, axis, joints: only, path: path.clone() };
     let r = joints::reach(&s.doc, &st, &asked);
     let mut stopped_by_contact = None;
+    // Sliding: the touch it stopped on held for the rest of the step (idea 28, off by default),
+    // along the touch's stored curve where there is one (P4; `SOLIDCRAFT_CONTACT_CURVES=0` turns
+    // that off). A drag that rides a curve goes on along it from step to step.
+    let slide = bool_(p, "slide").unwrap_or_else(|| solidcraft_geom::env::var_os("CONTACT_SLIDE").is_some_and(|v| v == "1"));
+    let curves = slide && axis.is_none() && super::motion::contact_ride::curves_on();
+    let mut riding = if curves {
+        super::motion::contact_ride::take(s)
+    } else {
+        s.contact_ride.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner).take().and(None)
+    };
+    let mut slid = None;
     let reached = match &r {
         // Only a reach that moves something touches the design (and so adds an undo step).
         Ok(x) if !x.values.is_empty() && s.doc.assembly.contact_enabled => {
-            // With contact sets on, the joints go toward the values found as joint.drive moves
-            // them, stopping where two parts of a set would pass into each other (#14682). No
-            // value is held on the way: the loops close from each step, so a loop the values
-            // close at both ends doesn't stop the drag in between.
-            let want: Vec<(u64, Vec<f64>)> = x.values.iter().map(|(id, q)| (*id, q.clone())).collect();
-            let (out, _) = super::motion::drive_with_contact(s, &want, &BTreeSet::new())?;
-            stopped_by_contact = out
-                .get("stopped_by_contact")
-                .filter(|v| v.is_object())
-                .cloned()
-                .map(serde_json::from_value::<ContactStop>)
-                .transpose()
-                .map_err(|e| bad(cmd, e.to_string()))?;
+            match riding.take().and_then(|rd| super::motion::contact_ride::ride(s, &asked, x, rd)) {
+                Some((done, rd)) => {
+                    stopped_by_contact = done.stop;
+                    seeded.extend(done.moved);
+                    slid = Some(done.report);
+                    if done.left {
+                        // The touch ended at a corner: today's drive takes the rest of the step.
+                        stopped_by_contact = drive_rest(s, x, cmd)?;
+                    } else {
+                        riding = Some(rd);
+                    }
+                }
+                None => {
+                    // With contact sets on, the joints go toward the values found as joint.drive
+                    // moves them, stopping where two parts of a set would pass into each other
+                    // (#14682). No value is held on the way: the loops close from each step, so a
+                    // loop the values close at both ends doesn't stop the drag in between.
+                    stopped_by_contact = drive_rest(s, x, cmd)?;
+                }
+            }
             x.clone()
         }
         Ok(x) => {
@@ -3068,17 +3099,32 @@ fn reach_placed(s: &mut Session, p: &Value) -> Result<Value> {
         }
         Err(_) => joints::Reached::default(),
     };
-    // Sliding: the touch it stopped on held for the rest of the step (idea 28, off by default).
-    let slide = bool_(p, "slide").unwrap_or_else(|| solidcraft_geom::env::var_os("CONTACT_SLIDE").is_some_and(|v| v == "1"));
-    let mut slid = None;
     if slide
         && axis.is_none()
+        && slid.is_none()
         && let Some(stop) = stopped_by_contact.clone()
-        && let Some(done) = super::motion::contact_slide::slide(s, &asked, &stop)
     {
-        stopped_by_contact = done.stop;
-        seeded.extend(done.moved);
-        slid = Some(done.report);
+        // Onto the touch's curve where it stopped, else held as a slide holds it.
+        let joined = match &r {
+            Ok(x) if curves => super::motion::contact_ride::join(s, &asked, x, &stop),
+            _ => None,
+        };
+        if let Some((done, rd)) = joined {
+            stopped_by_contact = done.stop;
+            seeded.extend(done.moved);
+            slid = Some(done.report);
+            if done.left {
+                if let Ok(x) = &r {
+                    stopped_by_contact = drive_rest(s, x, cmd)?;
+                }
+            } else {
+                riding = Some(rd);
+            }
+        } else if let Some(done) = super::motion::contact_slide::slide(s, &asked, &stop) {
+            stopped_by_contact = done.stop;
+            seeded.extend(done.moved);
+            slid = Some(done.report);
+        }
     }
     // (Not while an axis is turned as well: each joint would trade the point against the turn.)
     if let Some(stop) = stopped_by_contact.as_ref().filter(|_| axis.is_none()) {
@@ -3099,6 +3145,10 @@ fn reach_placed(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     s.pending_joint_bases = pending;
+    // Still on the curve after all of the step's changes: the next step rides on from here.
+    if curves {
+        super::motion::contact_ride::keep(s, riding);
+    }
     // The exact placement, when the reach is for one: a part inside a flexible occurrence is
     // where that occurrence shows it.
     let placed = if path.is_empty() { None } else { s.doc.path_placement(&path).map(|(_, m)| m) };
@@ -4710,6 +4760,9 @@ mod slide_tests;
 #[cfg(test)]
 #[path = "contact_curves_tests.rs"]
 mod curves_tests;
+#[cfg(test)]
+#[path = "contact_ride_tests.rs"]
+mod ride_tests;
 /// Capture Position: every moving joint keeps its current values (as the solver places them) as
 /// its captured position. Returns how many joints were captured.
 pub(in crate::cmd) fn capture_values(s: &mut Session) -> usize {

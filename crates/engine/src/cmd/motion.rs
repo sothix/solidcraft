@@ -45,6 +45,8 @@ pub(crate) mod associative;
 #[path = "contact_curves.rs"]
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod contact_curves;
+#[path = "contact_ride.rs"]
+pub(crate) mod contact_ride;
 #[path = "contact_slide.rs"]
 pub(crate) mod contact_slide;
 #[path = "contact_sweep.rs"]
@@ -775,6 +777,8 @@ fn drive_holding(
     stop_at_budget: bool,
     holds: Option<&contact_slide::Holds>,
 ) -> Result<(Value, joints::Solution)> {
+    #[cfg(test)]
+    contact_ride::counts::drive();
     let baseline = s.doc.clone();
     // #25873: a solve moves a shown view's shown placement along with the design. The trials below
     // reset the design to `baseline` over and over, so the moves the drive started with go back at

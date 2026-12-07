@@ -1593,6 +1593,10 @@ pub struct Session {
     /// undone): thrown away when the design changes in anything but joint values and limits.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) contact_curves: std::sync::Arc<std::sync::Mutex<cmd::motion::contact_curves::ContactCurves>>,
+    /// The contact curve a drag that slides rides on between its steps (`joint.reach`; never saved,
+    /// never undone, not shared with scratch copies). Behind a lock: the contact geometry it keeps
+    /// remembers its last measures in a cell, and a session is shared with other threads.
+    pub(crate) contact_ride: std::sync::Mutex<Option<Box<cmd::motion::contact_ride::Riding>>>,
     /// Monotonic counter bumped whenever `self.doc` is mutated or replaced (#24011).
     doc_generation: u64,
     /// Features copied with `timeline.copy` (pasted by `timeline.paste`).
@@ -2527,6 +2531,7 @@ impl Session {
             body_name_change: None,
             contact_meshes: Default::default(),
             contact_curves: Default::default(),
+            contact_ride: Default::default(),
             doc_generation: 0,
             clipboard: Vec::new(),
             sketch_clipboard: None,
@@ -6060,6 +6065,7 @@ impl Session {
             body_name_change: self.body_name_change.clone(),
             contact_meshes: self.contact_meshes.clone(),
             contact_curves: self.contact_curves.clone(),
+            contact_ride: Default::default(),
             doc_generation: self.doc_generation,
             clipboard: self.clipboard.clone(),
             sketch_clipboard: self.sketch_clipboard.clone(),
@@ -6302,6 +6308,7 @@ impl Session {
             body_name_change: None,
             contact_meshes: Default::default(),
             contact_curves: Default::default(),
+            contact_ride: Default::default(),
             doc_generation: self.doc_generation,
             clipboard: Vec::new(),
             sketch_clipboard: None,

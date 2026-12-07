@@ -825,6 +825,21 @@ impl ContactGeometry {
         Some(most)
     }
 
+    /// The pairs of bodies checked against each other, with the set members they are under.
+    pub(super) fn pair_list(&self) -> impl Iterator<Item = (usize, usize, &Member, &Member)> {
+        self.pairs.iter().map(|(a, b, x, y)| (*a, *b, x, y))
+    }
+
+    /// The gap between two bodies where `frames` has them, held touches left out: of flat parts their
+    /// outlines' ([`ContactGeometry::flat_gap`]), else their exact distance as
+    /// [`ContactGeometry::gap`] measures it. 0 where they touch; asked only where they are clear.
+    pub(super) fn pair_gap(&self, bodies: (usize, usize), frames: &[Mat]) -> Result<f64> {
+        match self.flat_gap(bodies, frames) {
+            Some(gap) => Ok(gap),
+            None => self.gap(frames, &[Overlap { a: String::new(), b: String::new(), bodies, met: None }]),
+        }
+    }
+
     /// The diagonal of body `i`'s exact box: no two of its points are further apart.
     pub(super) fn body_size(&self, i: usize) -> Option<f64> {
         let b = &self.bodies.get(i)?.exact_box;

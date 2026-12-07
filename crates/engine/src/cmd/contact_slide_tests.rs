@@ -289,6 +289,8 @@ fn a_sleeve_pushes_the_round_catch() {
 #[test]
 fn a_slide_goes_on_from_a_round_onto_the_edge_it_runs_into() {
     // Mirrored, J and H turn the other way: at -tj and -th where the probe has tj and th.
+    // (Today's slide: a step that rides the curve goes on across where the two run into each other.)
+    crate::cmd::motion::contact_ride::counts::curves(false);
     let mut s = probe(Extra::Mirror);
     let tj2 = 22.0;
     let mut th = th_catch(tj2, RS + RC + G, -24.6);
@@ -346,6 +348,8 @@ fn at_seam(along: f64) -> (f64, f64) {
 fn a_slide_goes_on_from_a_hair_either_side_of_where_a_round_runs_into_an_edge() {
     // Where a step ends at the end of the catch, the touch is a hair short of the edge or past it,
     // by however the last digits fall: from each, the next step goes on along the edge.
+    // (Today's slide: a step that rides the curve goes on across where the two run into each other.)
+    crate::cmd::motion::contact_ride::counts::curves(false);
     for along in [-1e-7, -1e-8, -1e-9, -1e-10, 0.0, 1e-10, 1e-9, 1e-8, 1e-7] {
         // J and H (as in the probe not mirrored) with the sleeve's centre there.
         let p = at_seam(along);
@@ -400,6 +404,8 @@ fn with_sliding_off_the_reply_is_as_without_the_switch() {
 
 #[test]
 fn a_slide_stops_where_the_edge_ends() {
+    // (Today's slide; a ride's twin is in the contact ride tests.)
+    crate::cmd::motion::contact_ride::counts::curves(false);
     let mut s = probe(Extra::None);
     let r = reach(&mut s, -35.0, json!({"slide": true}));
     assert_eq!(r["reached"], false, "{r}");
@@ -438,6 +444,8 @@ fn a_slide_stops_where_nothing_is_left_free() {
 
 #[test]
 fn a_second_touch_of_the_parts_held_stops_the_slide() {
+    // (Today's slide; a ride's twin is in the contact ride tests.)
+    crate::cmd::motion::contact_ride::counts::curves(false);
     let mut s = probe(Extra::Bump);
     let r = reach(&mut s, -20.0, json!({"slide": true}));
     assert_eq!(r["reached"], false, "{r}");

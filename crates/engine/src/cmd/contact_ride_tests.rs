@@ -749,3 +749,20 @@ fn a_ride_where_another_free_value_moves_the_point_too_is_todays_slide_to_the_by
     // Dragged by its tip, both values alone move the point: it rides.
     assert!(followed(&pull(&mut on, true, "F", TIP, (30.0, 45.0))));
 }
+
+#[test]
+fn a_ride_checks_a_pair_it_moves_whatever_the_class_taken_where_it_joined_says() {
+    // Every other pair classed as moved by nothing, as a class taken at a pose where nothing moves a
+    // pair would have it. Each step ends where today's slide does, H against the pin, and no ride
+    // takes a step to an end where H passes into it (one that left the pin out went on into it, and
+    // only the check where it ended turned it back).
+    counts::NEVER.with(|c| c.set(true));
+    counts::take_passed();
+    let (mut on, ons, offs) = both(|| probe(Extra::Stop), &[-4.0, -20.0], &[[SAME_DEG; 2], [SECOND_DEG; 2]], false);
+    let passed = counts::take_passed();
+    counts::NEVER.with(|c| c.set(false));
+    assert_eq!(passed, 0, "a ride went into the pin: {}\n{}", ons[1], offs[1]);
+    assert_eq!(ons[1]["reached"], false);
+    let gap = face_dist(value(&mut on, "HJ"), value(&mut on, "HH")) - RS;
+    assert!(gap > 0.0 && gap < 1e-3, "{gap}");
+}

@@ -78,6 +78,9 @@ const SAME_VALUE: f64 = 1e-12;
 const SCAN_PLACEMENTS: usize = 400;
 /// Halvings that find a second touch along the way.
 const SCAN_STEPS: usize = 40;
+/// How far (mm) two bodies may move against each other on a stretch and still be taken as not moved:
+/// a thousandth of the touch band of a part a millimetre across, far above the rounding of a placement.
+const STILL: f64 = 1e-9;
 
 /// Whether a reach that slides follows stored curves (`SOLIDCRAFT_CONTACT_CURVES=0` turns it off).
 pub(crate) fn curves_on() -> bool {
@@ -194,6 +197,20 @@ pub(crate) mod counts {
         /// are of where a ride goes; what it costs is benched on a real design, against
         /// [`super::BUILD_PLACEMENTS`]).
         pub(crate) static BUDGET: Cell<Option<usize>> = const { Cell::new(None) };
+        /// Every other pair classed as moved by nothing, as a class taken at a pose where nothing
+        /// moves them would have it.
+        pub(crate) static NEVER: Cell<bool> = const { Cell::new(false) };
+        /// Steps a ride took to their end and found parts passing into each other there.
+        static PASSED: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn passed() {
+        PASSED.with(|c| c.set(c.get() + 1));
+    }
+
+    /// Ride ends found passing into a part since the last call.
+    pub(crate) fn take_passed() -> usize {
+        PASSED.with(|c| c.replace(0))
     }
 
     pub(crate) fn curves(on: bool) {
@@ -409,6 +426,8 @@ impl Watch {
             Some([c]) => Moved::One(*c),
             Some(more) => Moved::Many(more.to_vec()),
         };
+        #[cfg(test)]
+        let moved = if counts::NEVER.with(std::cell::Cell::get) { Moved::Never } else { moved };
         Watch { bodies: w.bodies, names: w.names, moved, at: w.at }
     }
 }
@@ -1122,10 +1141,10 @@ fn settle(curve: &Curve, rig: &mut Rig, leader: usize, at: [f64; 2], gap: f64) -
 /// The way from `from` to `to` (design values on the curve, `along` the place at a measure of the way
 /// from `ta` to `tb`: the leading value `leader` where one value is followed, else the curve's own,
 /// with `turn` the most an angle turns on it), against the other pairs: each pair a value that changes
-/// moves either proved clear (no point of the two moves further toward the other than their gap where
-/// it was last measured), or, for a pair one of the two values moves, the first place along the way
-/// where it stops the step. `None` where a pair can't be proved clear. With the frames of the bodies at
-/// `to`.
+/// moves, and each pair that moved on a stretch whatever its class says, either proved clear (no point
+/// of the two moves further toward the other than their gap where it was last measured), or, for a
+/// pair one of the two values moves, the first place along the way where it stops the step. `None`
+/// where a pair can't be proved clear. With the frames of the bodies at `to`.
 #[allow(clippy::too_many_arguments)]
 fn check_way(
     rig: &mut Rig,
@@ -1154,13 +1173,18 @@ fn check_way(
             i.is_some_and(|i| last.0[i] != x[i])
         };
         for (n, watch) in rd.watches.iter_mut().enumerate() {
-            let watched = match &watch.moved {
+            let classed = match &watch.moved {
                 Moved::Never => false,
                 Moved::One(c) => moving(c) || !curve.coords.contains(c),
                 Moved::Many(cs) => cs.iter().any(|c| moving(c) || !curve.coords.contains(c)),
                 Moved::Any => true,
             };
-            if !watched || clear_between(&rd.geometry, watch, &last.1, &frames)? {
+            // The class was taken at one pose and may be wrong at this one: a pair it leaves out is left
+            // out only where the two did not move against each other on the stretch.
+            if !classed && rd.geometry.relative_travel(watch.bodies, &last.1, &frames)? <= STILL {
+                continue;
+            }
+            if clear_between(&rd.geometry, watch, &last.1, &frames)? {
                 continue;
             }
             match &watch.moved {
@@ -1276,6 +1300,8 @@ fn commit(s: &mut Session, rig: &mut Rig, rd: &Riding, curve: &Curve, ending: En
         return no("the design's own solve places the parts elsewhere");
     }
     if !rd.geometry.overlaps(s, &mut Spent::default(), true).is_ok_and(|o| o.is_empty()) {
+        #[cfg(test)]
+        counts::passed();
         back(s);
         return no("where it ends, parts pass into each other");
     }

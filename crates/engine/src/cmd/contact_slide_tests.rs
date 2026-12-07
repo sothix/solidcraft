@@ -327,6 +327,56 @@ fn a_slide_goes_on_from_a_round_onto_the_edge_it_runs_into() {
     assert_eq!(kinds, ["arc", "arc", "arc", "end", "edge", "edge"], "{kinds:?}");
 }
 
+/// How far clear of H the sleeve starts at the seam: inside the touch band, so a reach stops at once.
+const TOUCHING: f64 = 1e-5;
+
+/// Where the sleeve's centre is, in H's own frame (not mirrored), [`TOUCHING`] clear of H with the
+/// touch `along` mm along H's outline from where the catch runs on into H's edge: on the catch before
+/// it (< 0), on the edge past it (> 0).
+fn at_seam(along: f64) -> (f64, f64) {
+    if along < 0.0 {
+        let (d, turn) = (RS + RC + TOUCHING, -along / RC);
+        (K0.0 - d * turn.det_cos(), K0.1 - d * turn.det_sin())
+    } else {
+        (FACE_X - RS - TOUCHING, K0.1 + along)
+    }
+}
+
+#[test]
+fn a_slide_goes_on_from_a_hair_either_side_of_where_a_round_runs_into_an_edge() {
+    // Where a step ends at the end of the catch, the touch is a hair short of the edge or past it,
+    // by however the last digits fall: from each, the next step goes on along the edge.
+    for along in [-1e-7, -1e-8, -1e-9, -1e-10, 0.0, 1e-10, 1e-9, 1e-8, 1e-7] {
+        // J and H (as in the probe not mirrored) with the sleeve's centre there.
+        let p = at_seam(along);
+        let rb = (p.0 - B.0).det_hypot(p.1 - B.1);
+        let tj = bisect(|tj| (sleeve(tj).0 - B.0).det_hypot(sleeve(tj).1 - B.1) - rb, 0.0, 40.0);
+        let c = sleeve(tj);
+        let th = ((c.1 - B.1).det_atan2(c.0 - B.0) - (p.1 - B.1).det_atan2(p.0 - B.0)).to_degrees();
+        let mut s = probe(Extra::Mirror);
+        run(&mut s, "contact.enable_sets", json!({"enabled": false}));
+        run(&mut s, "joint.drive", json!({"joint": "HJ", "value": -tj}));
+        run(&mut s, "joint.drive", json!({"joint": "HH", "value": -th}));
+        run(&mut s, "contact.enable_sets", json!({"enabled": true}));
+        clear(&mut s);
+        let d = from_edge(&s, "J", S0, FACE_X, true);
+        assert!((d - RS - TOUCHING).abs() < 1e-9, "{along}: {d}");
+        let at = place(&s, "J", Vec3::new(S0.0, S0.1, 2.0));
+        let to = sleeve(tj - 2.0);
+        let r = run(&mut s, "joint.reach", json!({"occurrence": "J", "at": [at.x, at.y, at.z], "point": [to.0, -to.1, 2.0], "slide": true}));
+        clear(&mut s);
+        // It stopped where it started, and slid from there.
+        assert_eq!(r["reached"], true, "{along}: {r}");
+        let h = held(&r);
+        assert_eq!(h.len(), 1, "{along}: {r}");
+        assert_eq!(h[0]["on"].as_str(), Some("edge"), "{along}: {r}");
+        let d = h[0]["distance"].as_f64().unwrap_or(f64::NAN);
+        let (hj, hh) = (-value(&mut s, "HJ"), -value(&mut s, "HH"));
+        assert!((hj - (tj - 2.0)).abs() < 1e-6, "{along}: {hj}");
+        assert!((hh - th_edge(hj, d)).abs() < 1e-5, "{along}: H at {hh}, by hand {}", th_edge(hj, d));
+    }
+}
+
 #[test]
 fn away_from_contact_sliding_changes_nothing() {
     for tj in [5.0, -0.0001] {

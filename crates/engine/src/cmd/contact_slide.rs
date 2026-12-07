@@ -36,6 +36,12 @@ const AT_START: f64 = 1e-6;
 const ROUNDS: usize = 3;
 /// How far past its ends (mm on an edge, rad round an arc) a held point still counts as on it.
 const SLACK: f64 = 1e-9;
+/// How near (mm) the touches of two parts are to be at one place: where a feature runs on smoothly
+/// into another there, either may be the one held. A step that ended where a held touch ran off its
+/// feature leaves it short of the end by up to its travel over 2^[`END_STEPS`] (about 1e-9 mm on a
+/// step of a few mm), and which piece of an outline gives a touch's nearest points there depends on
+/// the last digits: the nearest points of the two features found can be that far apart.
+const ONE_PLACE: f64 = 1e-6;
 /// How far (mm, and in each entry of a turn) the parts may stand from where the trial had them.
 const SAME_PLACE: f64 = 1e-6;
 /// How many touch bands apart two parts that stopped a reach may be and still be held.
@@ -428,7 +434,7 @@ fn touches_held(s: &Session, geometry: &ContactGeometry, frames: &[Mat], stop: &
         let ((first, a), (second, b)) = (name(pair.0)?, name(pair.1)?);
         for touch in &touches {
             let hold = Hold::of(touch, (first.clone(), second.clone()), (&a, &b));
-            let same = |at: &(Vec3, Vec3)| at.0.dist(touch.at.0) <= SLACK && at.1.dist(touch.at.1) <= SLACK;
+            let same = |at: &(Vec3, Vec3)| at.0.dist(touch.at.0) <= ONE_PLACE && at.1.dist(touch.at.1) <= ONE_PLACE;
             match groups.iter_mut().find(|(at, _)| at.iter().any(same)) {
                 Some((at, holds)) => {
                     at.push(touch.at);

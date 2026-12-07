@@ -36,6 +36,9 @@ pub(super) enum Extra {
     /// The probe mirrored in y, J's arm 6 wide (x 36..42): clear of H's catch while the sleeve rides
     /// round it onto H's edge, the catch's round met before the edge it runs on into.
     Mirror,
+    /// A hole r 1 drilled across H from edge to edge (along x, at y 20, z 2), through the edge J's
+    /// sleeve slides on and the one opposite, through neither of H's flat faces.
+    Holed,
 }
 
 /// The centre of Cup's pocket, in H's (and Cup's) build frame, and the pocket's and the pin's radii.
@@ -84,6 +87,13 @@ pub(super) fn probe(extra: Extra) -> Session {
         json!({"length": 8, "width": 40, "height": 4, "corner": [FACE_X, low(-6.0, 40.0), 0], "operation": "new", "body_name": "HandleB"}),
     );
     r(&mut s, "solid.cylinder", join(K0.0, K0.1, RC, "HandleB"));
+    if extra == Extra::Holed {
+        r(
+            &mut s,
+            "solid.cylinder",
+            json!({"radius": 1, "height": 12, "base": [FACE_X - 2.0, 20, 2], "axis": [1, 0, 0], "operation": "cut", "targets": ["HandleB"]}),
+        );
+    }
     r(&mut s, "component.activate", json!({"component": 0}));
     if extra == Extra::Stop {
         r(&mut s, "component.create", json!({"name": "Stop"}));
@@ -254,6 +264,28 @@ fn a_sleeve_slides_on_the_edge_pushing_the_handle() {
         clear(&mut s);
     }
     // Against the hand value for the probe's own gap: the held gap only moves it a little.
+    let hh = value(&mut s, "HH");
+    assert!((hh - 24.169061).abs() < 0.05, "{hh}");
+}
+
+#[test]
+fn a_sleeve_slides_on_the_edge_of_a_handle_drilled_across() {
+    let mut s = probe(Extra::Holed);
+    for tj in [-4.0, -8.0, -12.0, -16.0, -20.0] {
+        let r = reach(&mut s, tj, json!({"slide": true}));
+        assert_eq!(r["reached"], true, "{tj}: {r}");
+        assert!(r.get("stopped_by_contact").is_none_or(Value::is_null), "{tj}: {r}");
+        let h = held(&r);
+        assert_eq!(h.len(), 1, "{r}");
+        assert_eq!((h[0]["on"].as_str(), h[0]["by"].as_str()), (Some("edge"), Some("arc")), "{r}");
+        let d = h[0]["distance"].as_f64().unwrap_or(f64::NAN);
+        assert!(d > RS && d < RS + 1e-3, "{d}");
+        let (hj, hh) = (value(&mut s, "HJ"), value(&mut s, "HH"));
+        assert!((hj - tj).abs() < 1e-6, "{hj}");
+        assert!((hh - th_edge(hj, d)).abs() < 1e-5, "{tj}: H at {hh}, by hand {}", th_edge(hj, d));
+        assert!((from_edge(&s, "J", S0, FACE_X, true) - d).abs() < 1e-6);
+        clear(&mut s);
+    }
     let hh = value(&mut s, "HH");
     assert!((hh - 24.169061).abs() < 0.05, "{hh}");
 }

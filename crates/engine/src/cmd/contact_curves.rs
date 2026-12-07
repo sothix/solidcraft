@@ -30,7 +30,7 @@ use solidcraft_doc::joints::{self, Joint};
 use solidcraft_doc::{Document, Mat, ModelState, mat_inverse, mat_mul};
 use solidcraft_feature_contact::{Shape, Touch, TouchKey};
 
-use super::contact_sweep::{ContactGeometry, MemberKey, Spent};
+use super::contact_sweep::{ContactGeometry, MemberKey, Spent, member_pair};
 use crate::Session;
 use crate::schema::joints::ContactStop;
 
@@ -96,6 +96,8 @@ pub(crate) enum Uncovered {
     NoTouch,
     /// The gap does not change with the values where it starts.
     Singular,
+    /// One value moves the pair, and its stops were not asked for.
+    OneValue,
 }
 
 /// Two members of a contact set (occurrence ids) and their names.
@@ -615,7 +617,7 @@ impl Dir {
         }
     }
 
-    fn sign(self) -> f64 {
+    pub(crate) fn sign(self) -> f64 {
         match self {
             Dir::Back => -1.0,
             Dir::Forward => 1.0,
@@ -897,6 +899,12 @@ impl Curve {
 
     /// [`Curve::extend`] on a rig laid out already ([`Curve::rig`]), the joints' limits `limits`.
     pub(crate) fn extend_in(&mut self, rig: &mut Rig, limits: &[Option<(f64, f64)>; 2], dir: Dir, nodes: usize) -> Extended {
+        self.extend_by(rig, limits, dir, nodes, usize::MAX)
+    }
+
+    /// [`Curve::extend_in`], no further step taken once it has made `placements` placements (the step
+    /// that passes them is finished).
+    pub(crate) fn extend_by(&mut self, rig: &mut Rig, limits: &[Option<(f64, f64)>; 2], dir: Dir, nodes: usize, placements: usize) -> Extended {
         let limits = *limits;
         let sc = self.scaled();
         // A limit that stopped it has moved on past its end: it goes on.
@@ -907,7 +915,12 @@ impl Curve {
             }
         }
         let (n0, p0) = (self.nodes.len(), rig.placements);
-        while self.nodes.len() < n0 + nodes && self.ends[dir.index()] == End::Open && !self.closed && self.nodes.len() < MAX_NODES {
+        while self.nodes.len() < n0 + nodes
+            && self.ends[dir.index()] == End::Open
+            && !self.closed
+            && self.nodes.len() < MAX_NODES
+            && rig.placements - p0 < placements
+        {
             match self.step(rig, &sc, dir, &limits) {
                 Stepped::Added => {}
                 Stepped::Closed | Stepped::Ended => break,
@@ -1281,6 +1294,80 @@ impl Curve {
         done(i, u0, shift, Some(Clip::NotOnCurve))
     }
 
+    /// From `from` along the curve by `by` (scaled mm along its segments' chords, each segment's own
+    /// measure taken in proportion; forward where `by` is positive), with how far it went: or short of it
+    /// where the pieces that touch change, the curve is built no further, or a limit (as `limits` has
+    /// them) is met. Where neither value is held, the measure goes on through folds; round a closed
+    /// curve, the angles go on by its wrap.
+    pub(crate) fn walk(&self, from: Where, by: f64, limits: &[Option<(f64, f64)>; 2]) -> Option<(Advanced, f64)> {
+        let n = self.segments();
+        let mut i = self.index(from.seg)?;
+        let forward = by >= 0.0;
+        let mut left = by.abs();
+        let mut u0 = from.u;
+        let mut shift = [0.0; 2];
+        let mut went = 0.0;
+        let sign = if forward { 1.0 } else { -1.0 };
+        let done = |i: usize, u: f64, shift: [f64; 2], clip: Option<Clip>, went: f64| {
+            let to = Where { seg: self.stable(i), u };
+            Some((Advanced { to, at: add(self.point(to)?, shift), clip }, sign * went))
+        };
+        let outside = |p: [f64; 2]| (0..2).find(|k| limits[*k].is_some_and(|(lo, hi)| p[*k] < lo || p[*k] > hi));
+        let sc = self.scaled();
+        for _ in 0..=n {
+            let (a, b) = self.ends_of(i)?;
+            if a.knot {
+                return done(i, if forward { 0.0 } else { 1.0 }, shift, Some(Clip::Knot), went);
+            }
+            let seg = self.stable(i);
+            let value = |u: f64| self.point(Where { seg, u }).map(|p| add(p, shift));
+            // The segment's length in the measure: its chord.
+            let chord = norm(sub(sc.scaled(b.at), sc.scaled(a.at)));
+            let room = chord * if forward { 1.0 - u0 } else { u0 };
+            let last = left <= room;
+            let ue = if last && chord > 0.0 { (u0 + sign * left / chord).clamp(0.0, 1.0) } else if last { u0 } else if forward { 1.0 } else { 0.0 };
+            const PARTS: usize = 16;
+            let mut prev = u0;
+            for k in 1..=PARTS {
+                let u = u0 + (ue - u0) * k as f64 / PARTS as f64;
+                if let Some(lim) = outside(value(u)?) {
+                    let (mut lo, mut hi) = (prev, u);
+                    for _ in 0..60 {
+                        let m = 0.5 * (lo + hi);
+                        if outside(value(m)?).is_some() { hi = m } else { lo = m }
+                    }
+                    return done(i, lo, shift, Some(Clip::Limit(lim)), went + (lo - u0).abs() * chord);
+                }
+                prev = u;
+            }
+            if last {
+                return done(i, ue, shift, None, went + left);
+            }
+            left -= room;
+            went += room;
+            if forward {
+                if i + 1 >= n && !self.closed {
+                    return done(i, 1.0, shift, Some(Clip::End), went);
+                }
+                if i + 1 == n {
+                    shift = add(shift, self.wrap);
+                }
+                i = (i + 1) % n;
+                u0 = 0.0;
+            } else {
+                if i == 0 && !self.closed {
+                    return done(i, 0.0, shift, Some(Clip::End), went);
+                }
+                if i == 0 {
+                    shift = sub(shift, self.wrap);
+                }
+                i = (i + n - 1) % n;
+                u0 = 1.0;
+            }
+        }
+        done(i, u0, shift, Some(Clip::NotOnCurve), went)
+    }
+
     /// The place on the curve with `fix`'s value held, the other found by placing the mechanism until
     /// the pair's exact gap is within [`SETTLE_TOL`] of the target, from `guess` (as a look-up predicts
     /// it): moved the way the gap grows where `guess` is blocked. Where the curve runs nearly along the
@@ -1500,6 +1587,71 @@ pub(super) fn motions_in(s: &Session, pair: &Pair, candidates: &[Coord], all: Op
     Ok(Motions { moving, placements: rig.placements })
 }
 
+/// A pair of bodies of the contact sets, and what moves it ([`watched_in`]).
+#[derive(Clone, Debug)]
+pub(crate) struct Watched {
+    pub(crate) bodies: (usize, usize),
+    /// The two set members it is under.
+    pub(crate) names: (String, String),
+    /// The values asked that move the two against each other; `None` where it can't be told (a pair
+    /// of the two members' bodies is not flat, or the design can't be placed).
+    pub(crate) moved_by: Option<Vec<Coord>>,
+    /// Where its gap was measured last (every body's frame, as the design's contact geometry numbers
+    /// them), and the gap there: a ride that bounds how far the two came since needs no measure.
+    pub(crate) at: Option<(Vec<Mat>, f64)>,
+}
+
+/// Each pair of bodies of the contact sets (`all`, of `s`) but those of `pair`, with which of
+/// `candidates` move it where `s` stands: each moved a little alone, as [`motions`] moves it, every
+/// pair measured at the one placement (where two move a pair the same way, both are named).
+pub(super) fn watched_in(s: &Session, candidates: &[Coord], all: &ContactGeometry, pair: &Pair) -> Vec<Watched> {
+    let key = pair.key();
+    let key = (MemberKey::Occurrence(key.0), MemberKey::Occurrence(key.1));
+    let mut list: Vec<(Watched, (MemberKey, MemberKey))> = all
+        .pair_list()
+        .map(|(a, b, x, y)| (Watched { bodies: (a, b), names: (x.1.clone(), y.1.clone()), moved_by: None, at: None }, member_pair(&x.0, &y.0)))
+        .filter(|(_, k)| *k != key)
+        .collect();
+    let ground = Ground::of(s);
+    let placed = Rig::new_in(&ground, s, pair, candidates, Some(all)).ok().and_then(|mut rig| {
+        let from = rig.from.clone();
+        rig.place(&from);
+        let f0 = all.frames(rig.session()).ok()?;
+        Some((rig, from, f0))
+    });
+    let Some((mut rig, from, f0)) = placed else {
+        return list.into_iter().map(|(w, _)| w).collect();
+    };
+    // A pair of set members is told where all its pairs of bodies are flat.
+    let flat: Vec<bool> = list.iter().map(|(_, k)| list.iter().filter(|(_, x)| x == k).all(|(w, _)| all.flat_gap(w.bodies, &f0).is_some())).collect();
+    let mut moved: Vec<Vec<Coord>> = vec![Vec::new(); list.len()];
+    for (k, c) in candidates.iter().enumerate() {
+        let mut x = from.clone();
+        x[k] += PROBE;
+        if !rig.place(&x) {
+            x[k] = from[k] - PROBE;
+            if !rig.place(&x) {
+                continue;
+            }
+        }
+        let Ok(f1) = all.frames(rig.session()) else { continue };
+        let travel: Vec<f64> = list.iter().map(|(w, _)| all.relative_travel(w.bodies, &f0, &f1).unwrap_or(f64::INFINITY)).collect();
+        // As far as any pair of bodies of the two members moves.
+        for (i, (_, k)) in list.iter().enumerate() {
+            let most = list.iter().zip(&travel).filter(|((_, x), _)| x == k).map(|(_, t)| *t).fold(0.0, f64::max);
+            if most > MOVES {
+                moved[i].push(*c);
+            }
+        }
+    }
+    for (i, (w, _)) in list.iter_mut().enumerate() {
+        if flat[i] {
+            w.moved_by = Some(std::mem::take(&mut moved[i]));
+        }
+    }
+    list.into_iter().map(|(w, _)| w).collect()
+}
+
 fn dot_n(a: &[f64], b: &[f64]) -> f64 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
@@ -1671,6 +1823,8 @@ pub(crate) struct Reference {
 
 #[derive(Clone, Debug)]
 pub(crate) struct Entry {
+    /// Which entry it is: not taken again by another of the store (a pair may have more than one).
+    pub(crate) id: u64,
     pub(crate) pair: (u64, u64),
     pub(crate) coords: Vec<Coord>,
     pub(crate) fingerprint: u64,
@@ -1698,9 +1852,71 @@ impl Entry {
 pub(crate) struct ContactCurves {
     entries: Vec<Entry>,
     clock: u64,
+    /// Stops a drag found no curve to follow at for a reason of the design alone (the design's
+    /// fingerprint, the two parts the stop names either way round, and where the reason is the part it
+    /// takes, the occurrence and path a reach takes): the next stop there slides as today without
+    /// looking again.
+    declined: VecDeque<(u64, (String, String), Option<(u64, Vec<u64>)>)>,
+    /// What moves each pair of bodies of the contact sets, by the design's fingerprint and the values
+    /// asked ([`watched_in`]).
+    watched: VecDeque<(u64, Vec<Coord>, Vec<Watched>)>,
+}
+
+/// Most stops [`ContactCurves`] remembers declining, and most designs it remembers what moves their
+/// pairs for.
+const DECLINED: usize = 64;
+const WATCHED: usize = 8;
+
+/// The two names in one order.
+fn sorted<'a>(names: (&'a str, &'a str)) -> (&'a str, &'a str) {
+    if names.0 <= names.1 { names } else { (names.1, names.0) }
 }
 
 impl ContactCurves {
+    /// Whether a stop on `names` was declined before in the design `fingerprint`: for the pair alone
+    /// (`grab` `None`), or for a reach of `grab` (occurrence, path).
+    pub(crate) fn declined(&self, fingerprint: u64, names: (&str, &str), grab: Option<(u64, &[u64])>) -> bool {
+        let (x, y) = sorted(names);
+        self.declined.iter().any(|(f, (a, b), g)| *f == fingerprint && a == x && b == y && g.as_ref().map(|(o, p)| (*o, p.as_slice())) == grab)
+    }
+
+    /// Remembers declining a stop (see [`ContactCurves::declined`]), the oldest let go past [`DECLINED`].
+    pub(crate) fn decline(&mut self, fingerprint: u64, names: (&str, &str), grab: Option<(u64, &[u64])>) {
+        if self.declined(fingerprint, names, grab) {
+            return;
+        }
+        if self.declined.len() >= DECLINED {
+            self.declined.pop_front();
+        }
+        let (x, y) = sorted(names);
+        self.declined.push_back((fingerprint, (x.to_string(), y.to_string()), grab.map(|(o, p)| (o, p.to_vec()))));
+    }
+
+    /// What moves each pair of bodies of the contact sets of the design `fingerprint` ([`watched_in`]
+    /// of `s` for `candidates`): found where it was measured before, else measured and kept.
+    pub(super) fn watched(&mut self, s: &Session, fingerprint: u64, candidates: &[Coord], all: &ContactGeometry, pair: &Pair) -> Vec<Watched> {
+        if let Some((_, _, w)) = self.watched.iter().find(|(f, c, _)| *f == fingerprint && c == candidates) {
+            return w.clone();
+        }
+        let w = watched_in(s, candidates, all, pair);
+        if self.watched.len() >= WATCHED {
+            self.watched.pop_front();
+        }
+        self.watched.push_back((fingerprint, candidates.to_vec(), w.clone()));
+        w
+    }
+
+    /// Keeps where a ride measured the pairs of [`ContactCurves::watched`] last (`at`, in its order).
+    pub(super) fn keep_measures(&mut self, fingerprint: u64, candidates: &[Coord], at: impl Iterator<Item = Option<(Vec<Mat>, f64)>>) {
+        if let Some((_, _, w)) = self.watched.iter_mut().find(|(f, c, _)| *f == fingerprint && c == candidates) {
+            for (w, at) in w.iter_mut().zip(at) {
+                if at.is_some() {
+                    w.at = at;
+                }
+            }
+        }
+    }
+
     pub(crate) fn entries(&self) -> &[Entry] {
         &self.entries
     }
@@ -1728,13 +1944,14 @@ impl ContactCurves {
     /// moves): found among those built, or built (for a curve, only its start: [`Curve::extend`]
     /// builds it). A curve is the one through the place at the target gap nearest where `s` stands.
     pub(crate) fn find_or_start(&mut self, s: &Session, stop: &ContactStop, candidates: &[Coord]) -> Result<usize, Uncovered> {
-        self.find_or_start_in(s, stop, candidates, fingerprint(s), None)
+        self.find_or_start_in(s, stop, candidates, fingerprint(s), None, true)
     }
 
     /// [`ContactCurves::find_or_start`] for the design of `fingerprint` ([`fingerprint`] of `s`),
     /// with its contact geometry made already ([`Rig::new_in`]). What was built for other designs is
     /// kept (a copy of the design tried with a change does not throw away the design's own): the
-    /// memory cap ([`MAX_BYTES`]) lets the least used go.
+    /// memory cap ([`MAX_BYTES`]) lets the least used go. Without `stops`, a pair one value moves is
+    /// refused ([`Uncovered::OneValue`]) before its stops are scanned for.
     pub(super) fn find_or_start_in(
         &mut self,
         s: &Session,
@@ -1742,6 +1959,7 @@ impl ContactCurves {
         candidates: &[Coord],
         fingerprint: u64,
         all: Option<&ContactGeometry>,
+        stops: bool,
     ) -> Result<usize, Uncovered> {
         let pair = Pair::named(s, &stop.a, &stop.b).ok_or(Uncovered::NotAPair)?;
         let found = motions_in(s, &pair, candidates, all)?;
@@ -1755,6 +1973,7 @@ impl ContactCurves {
             },
             [(c, scale)] => match self.entries.iter().position(|e| same(e) && matches!(e.kind, Kind::Stops(_))) {
                 Some(i) => return self.touched(i),
+                None if !stops => return Err(Uncovered::OneValue),
                 None => Kind::Stops(Stops::build(s, &pair, *c, *scale)?),
             },
             [(p, sp), (q, sq)] => {
@@ -1773,7 +1992,7 @@ impl ContactCurves {
         };
         let reference = reference(s, &pair, &coords, None, all);
         self.clock += 1;
-        self.entries.push(Entry { pair: key, coords, fingerprint, reference, kind, used: self.clock });
+        self.entries.push(Entry { id: self.clock, pair: key, coords, fingerprint, reference, kind, used: self.clock });
         self.keep_within(MAX_BYTES);
         Ok(self.entries.len() - 1)
     }
@@ -1818,9 +2037,9 @@ impl ContactCurves {
             .is_some_and(|now| now.pose.iter().flatten().zip(r.pose.iter().flatten()).all(|(a, b)| (a - b).abs() <= 1e-9))
     }
 
-    /// The entry built for the design of `fingerprint` for the pair `pair` in `coords`.
-    pub(crate) fn find(&self, fingerprint: u64, pair: (u64, u64), coords: &[Coord]) -> Option<usize> {
-        self.entries.iter().position(|e| e.fingerprint == fingerprint && e.pair == pair && e.coords == coords)
+    /// The entry [`Entry::id`] names, where it is still kept.
+    pub(crate) fn by_id(&self, id: u64) -> Option<usize> {
+        self.entries.iter().position(|e| e.id == id)
     }
 }
 

@@ -553,3 +553,199 @@ fn values_a_loop_ties_are_left_out_and_the_ride_stops_where_the_tied_arm_meets_i
     clear(&mut on);
     assert!(value(&mut on, "HJ") >= hj - 1e-6);
 }
+
+/// The elbow probe: an arm U hinged to the base at the origin (x -4..34, z 0..4), a forearm F hinged
+/// on U at (30, 0) (x 30..55, z 4..8) with a round tip r 3 at (55, 0), and a grounded wall whose face
+/// is y 30 (z 4..8), F and the wall a contact set. The tip's centre is moved by both hinges. With
+/// `finger`, a finger L hinged on F at the tip (x 55..67, z 8..12): a third value that moves its end.
+fn elbow(finger: bool) -> Session {
+    let mut s = Session::default();
+    let mut r = |cmd: &str, p: Value| {
+        run(&mut s, cmd, p);
+    };
+    let body = |name: &str, corner: [f64; 3], size: [f64; 3], body: &str| {
+        (name.to_string(), json!({"length": size[0], "width": size[1], "height": size[2], "corner": corner, "operation": "new", "body_name": body}))
+    };
+    let mut parts = vec![
+        body("Base", [-20.0, -40.0, -10.0], [100.0, 80.0, 4.0], "BaseB"),
+        body("U", [-4.0, -3.0, 0.0], [38.0, 6.0, 4.0], "UB"),
+        body("F", [30.0, -2.0, 4.0], [25.0, 4.0, 4.0], "FB"),
+        body("Wall", [-20.0, 30.0, 4.0], [100.0, 10.0, 4.0], "WallB"),
+    ];
+    if finger {
+        parts.push(body("L", [55.0, -1.5, 8.0], [12.0, 3.0, 4.0], "LB"));
+    }
+    for (name, p) in parts {
+        r("component.create", json!({"name": name}));
+        r("solid.box", p);
+        if name == "F" {
+            r("solid.cylinder", json!({"radius": 3, "height": 4, "base": [55, 0, 4], "axis": [0, 0, 1], "operation": "join", "targets": ["FB"]}));
+        }
+        r("component.activate", json!({"component": 0}));
+    }
+    r("occurrence.ground", json!({"occurrence": "Base:1", "grounded": true}));
+    r("occurrence.ground", json!({"occurrence": "Wall:1", "grounded": true}));
+    let hinge = |a: &str, b: &str, x: f64, name: &str| json!({"type": "revolute", "a": a, "b": b, "at": {"occurrence": a, "point": [x, 0, 0], "z": [0, 0, 1]}, "name": name});
+    r("joint.as_built", hinge("Base", "U", 0.0, "HU"));
+    r("joint.as_built", hinge("U", "F", 30.0, "HF"));
+    if finger {
+        r("joint.as_built", hinge("F", "L", 55.0, "HL"));
+    }
+    r("contact.create", json!({"occurrences": ["F", "Wall"], "name": "FW"}));
+    r("contact.enable_sets", json!({"enabled": true}));
+    s
+}
+
+/// The elbow probe's tip centre (F's (55, 0, 6) as built).
+const TIP: (f64, f64, f64) = (55.0, 0.0, 6.0);
+
+/// `joint.reach` of `occ`'s point `local` (as built) to (x, y) at the point's own height, with sliding
+/// on, and curves on or off.
+fn pull(s: &mut Session, curves: bool, occ: &str, local: (f64, f64, f64), (x, y): (f64, f64)) -> Value {
+    counts::curves(curves);
+    let at = place(s, occ, Vec3::new(local.0, local.1, local.2));
+    let r = run(s, "joint.reach", json!({"occurrence": occ, "at": [at.x, at.y, at.z], "point": [x, y, at.z], "slide": true}));
+    counts::curves(true);
+    r
+}
+
+/// How far the elbow probe's tip centre is from (x, y) in its plane.
+fn tip_miss(s: &Session, (x, y): (f64, f64)) -> f64 {
+    let p = place(s, "F", Vec3::new(TIP.0, TIP.1, TIP.2));
+    (p.x - x).det_hypot(p.y - y)
+}
+
+#[test]
+fn a_ride_where_both_values_move_the_point_ends_nearest_the_target_along_the_touch() {
+    // Targets above the wall: the nearest place the tip can be is straight below each, its centre the held
+    // distance off the wall's face (the arm stays bent as the first reach bends it, its elbow up: from
+    // tip x 35.75 on, the forearm's edge by the elbow comes to the wall as well). Some steps go far along
+    // the wall in one step.
+    let (mut on, mut off) = (elbow(false), elbow(false));
+    for to in [(45.0, 45.0), (43.0, 45.0), (38.0, 45.0), (41.0, 50.0), (37.0, 42.0), (44.5, 60.0)] {
+        let a = pull(&mut off, false, "F", TIP, to);
+        let b = pull(&mut on, true, "F", TIP, to);
+        assert!(followed(&b), "{to:?}: {b}");
+        assert_eq!(b["reached"], false, "{b}");
+        let d = held(&b)[0]["distance"].as_f64().unwrap_or(f64::NAN);
+        let p = place(&on, "F", Vec3::new(TIP.0, TIP.1, TIP.2));
+        assert!((p.y - (30.0 - d)).abs() < 1e-6, "{to:?}: tip at {p:?}, held {d}");
+        let (miss, best) = (tip_miss(&on, to), to.1 - (30.0 - d));
+        assert!(miss < best + 1e-6, "{to:?}: {miss} from the target, {best} the least: tip at {p:?}\n{b}");
+        // No farther than today's slide.
+        let today = tip_miss(&off, to);
+        assert!(miss <= today + 1e-6, "{to:?}: riding {miss}, sliding {today}\n{b}\n{a}");
+        // Short of the target, the touch held is what stopped it, as today's slide says; nothing else.
+        let (stop, last) = (&b["stopped_by_contact"], &held(&b)[held(&b).len() - 1]);
+        assert!(stop.is_object() && a["stopped_by_contact"].is_object(), "{to:?}: {b}\n{a}");
+        assert_eq!((&stop["a"], &stop["b"], stop["fraction"].as_f64()), (&last["a"], &last["b"], Some(1.0)), "{b}");
+        let none = |v: &Value, k: &str| v.get(k).is_none_or(Value::is_null);
+        assert!(["stopped_by_held_loop", "nothing_left_free", "stopped_by_feature_end"].iter().all(|k| none(&b["slid"], k)), "{b}");
+        assert!(none(&b, "stopped_by_loop") && none(&b, "stopped_by_limit"), "{b}");
+        clear(&mut on);
+    }
+    // Past where the forearm's edge meets the wall: the ride stops at that corner, with what stopped it, as
+    // far as today's slide (to the touch bands: the ride rests 2 bands off the second side, a drive 1.5 to 2).
+    let to = (30.0, 45.0);
+    let a = pull(&mut off, false, "F", TIP, to);
+    let b = pull(&mut on, true, "F", TIP, to);
+    assert!(followed(&b) && b["reached"] == false, "{b}");
+    assert!(b["stopped_by_contact"].is_object() || b["slid"]["nothing_left_free"].is_array(), "{b}");
+    let (miss, today) = (tip_miss(&on, to), tip_miss(&off, to));
+    let p = place(&on, "F", Vec3::new(TIP.0, TIP.1, TIP.2));
+    assert!(miss <= today + 1e-5 && p.x > 35.0 && p.x < 36.5, "riding {miss} (tip at {p:?}), sliding {today}\n{b}\n{a}");
+    clear(&mut on);
+}
+
+/// The elbow probe's hinges (degrees) with its tip centre at (x, y), the elbow down.
+fn elbow_at((x, y): (f64, f64)) -> (f64, f64) {
+    let (l1, l2) = (30.0, 25.0);
+    let b = ((x * x + y * y - l1 * l1 - l2 * l2) / (2.0 * l1 * l2)).det_acos();
+    let a = y.det_atan2(x) - (l2 * b.det_sin()).det_atan2(l1 + l2 * b.det_cos());
+    (a.to_degrees(), b.to_degrees())
+}
+
+#[test]
+fn a_drag_that_joins_a_second_curve_of_a_pair_rides_on_that_one() {
+    // Riding the wall near x 45, then set down far along it (contact sets off): the next stop starts
+    // a second curve of the same pair, and the steps after ride on that one, as far as today's slide.
+    let (mut on, mut off) = (elbow(false), elbow(false));
+    pull(&mut off, false, "F", TIP, (45.0, 45.0));
+    assert!(followed(&pull(&mut on, true, "F", TIP, (45.0, 45.0))));
+    let (hu, hf) = elbow_at((20.0, 26.0));
+    for s in [&mut on, &mut off] {
+        run(s, "contact.enable_sets", json!({"enabled": false}));
+        run(s, "joint.drive", json!({"joint": "HU", "value": hu}));
+        run(s, "joint.drive", json!({"joint": "HF", "value": hf}));
+        run(s, "contact.enable_sets", json!({"enabled": true}));
+    }
+    for (k, to) in [(18.0, 45.0), (16.0, 45.0), (14.0, 45.0)].into_iter().enumerate() {
+        let a = pull(&mut off, false, "F", TIP, to);
+        let b = pull(&mut on, true, "F", TIP, to);
+        assert!(followed(&b), "{to:?}: {b}");
+        let (miss, today) = (tip_miss(&on, to), tip_miss(&off, to));
+        assert!(miss <= today + 1e-6, "{to:?}: riding {miss}, sliding {today}\n{b}\n{a}");
+        if k == 0 {
+            assert_eq!(entries(&on).len(), 2);
+        }
+        clear(&mut on);
+    }
+    assert_eq!(entries(&on).len(), 2);
+}
+
+#[test]
+fn a_touch_one_value_moves_is_slid_as_today_and_nothing_is_built_for_it() {
+    // H dragged by its catch into the pin right of its edge: only H's hinge moves the two.
+    let (mut on, mut off) = (probe(Extra::Stop), probe(Extra::Stop));
+    for dx in [2.0, 3.0, 4.0] {
+        let drag = |s: &mut Session, curves: bool| {
+            counts::curves(curves);
+            let at = place(s, "H", Vec3::new(super::slide_tests::K0.0, super::slide_tests::K0.1, 2.0));
+            let r = run(s, "joint.reach", json!({"occurrence": "H", "at": [at.x, at.y, at.z], "point": [at.x + dx, at.y, 2.0], "slide": true}));
+            counts::curves(true);
+            r
+        };
+        let (a, b) = (drag(&mut off, false), drag(&mut on, true));
+        assert!(b["stopped_by_contact"].is_object(), "{b}");
+        assert_eq!(serde_json::to_string(&b).ok(), serde_json::to_string(&a).ok(), "{dx}");
+        assert!(!riding(&on));
+    }
+    // Declined for the pair, with nothing built for it: no stops scanned, no curve.
+    let fp = crate::cmd::motion::contact_curves::fingerprint(&on);
+    let kept = on.contact_curves.lock().unwrap_or_else(|e| e.into_inner());
+    assert!(kept.declined(fp, ("Stop:1", "H:1"), None));
+    assert!(kept.entries().iter().all(|e| matches!(e.kind, Kind::Never)), "{} entries", kept.entries().len());
+}
+
+#[test]
+fn a_ride_that_needs_more_curve_than_a_reach_may_build_is_todays_slide_and_builds_on() {
+    // A reach may build only a node or two: the first step needs more and is today's slide to the byte;
+    // the next, from there, rides, no farther than today's.
+    counts::budget(Some(1));
+    let (mut on, mut off) = (elbow(false), elbow(false));
+    let to = (45.0, 45.0);
+    let (a, b) = (pull(&mut off, false, "F", TIP, to), pull(&mut on, true, "F", TIP, to));
+    assert!(!followed(&b), "{b}");
+    assert_eq!(serde_json::to_string(&b).ok(), serde_json::to_string(&a).ok());
+    clear(&mut on);
+    let (a, b) = (pull(&mut off, false, "F", TIP, to), pull(&mut on, true, "F", TIP, to));
+    counts::budget(None);
+    assert!(followed(&b) && b["stopped_by_contact"].is_object(), "{b}");
+    let (miss, today) = (tip_miss(&on, to), tip_miss(&off, to));
+    assert!(miss <= today + 1e-6, "riding {miss}, sliding {today}\n{b}\n{a}");
+    clear(&mut on);
+}
+
+#[test]
+fn a_ride_where_another_free_value_moves_the_point_too_is_todays_slide_to_the_byte() {
+    let (mut on, mut off) = (elbow(true), elbow(true));
+    for to in [(45.0, 60.0), (40.0, 60.0), (30.0, 58.0)] {
+        let a = pull(&mut off, false, "L", (66.0, 0.0, 10.0), to);
+        let b = pull(&mut on, true, "L", (66.0, 0.0, 10.0), to);
+        assert!(b.get("slid").is_some(), "{to:?}: it slides: {b}");
+        assert_eq!(serde_json::to_string(&b).ok(), serde_json::to_string(&a).ok(), "{to:?}");
+        assert!(!riding(&on));
+    }
+    // Dragged by its tip, both values alone move the point: it rides.
+    assert!(followed(&pull(&mut on, true, "F", TIP, (30.0, 45.0))));
+}

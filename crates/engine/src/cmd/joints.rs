@@ -2948,10 +2948,6 @@ fn held_values(s: &Session, j: &Joint, requested: &[f64], driven: &[usize], r: &
 /// Joints `joint.reach` takes at most in `joints`.
 pub const MAX_REACH_JOINTS: usize = 1000;
 
-/// `joint.reach`: moves the joints on an occurrence's chain so that a point of it comes as near
-/// as it can to a point in the world, with `z` its axis turned that way too, and says how near it
-/// got and what stopped it. A reach that can move nothing is a reply with its `reason`, not an
-/// error.
 /// A reach's values driven to with contact sets on, as joint.drive moves them: where it stopped on a
 /// contact, if it did.
 fn drive_rest(s: &mut Session, x: &joints::Reached, cmd: &str) -> Result<Option<ContactStop>> {
@@ -2965,6 +2961,10 @@ fn drive_rest(s: &mut Session, x: &joints::Reached, cmd: &str) -> Result<Option<
         .map_err(|e| bad(cmd, e.to_string()))
 }
 
+/// `joint.reach`: moves the joints on an occurrence's chain so that a point of it comes as near
+/// as it can to a point in the world, with `z` its axis turned that way too, and says how near it
+/// got and what stopped it. A reach that can move nothing is a reply with its `reason`, not an
+/// error.
 fn reach(s: &mut Session, p: &Value) -> Result<Value> {
     // A reach that slides measures where parts touch to a millionth of a millimetre: the positions it
     // places are written back past the last digits, not to a solve's own rounding.
@@ -3060,15 +3060,19 @@ fn reach_placed(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         s.contact_ride.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner).take().and(None)
     };
+    let mut budget = super::motion::contact_ride::Budget::new();
     let mut slid = None;
+    // A ride where the two values alone move the point: nothing else goes on past where it stops.
+    let mut alone = false;
     let reached = match &r {
         // Only a reach that moves something touches the design (and so adds an undo step).
         Ok(x) if !x.values.is_empty() && s.doc.assembly.contact_enabled => {
-            match riding.take().and_then(|rd| super::motion::contact_ride::ride(s, &asked, x, rd)) {
+            match riding.take().and_then(|rd| super::motion::contact_ride::ride(s, &asked, x, rd, &mut budget)) {
                 Some((done, rd)) => {
                     stopped_by_contact = done.stop;
                     seeded.extend(done.moved);
                     slid = Some(done.report);
+                    alone = done.alone && !done.left;
                     if done.left {
                         // The touch ended at a corner: today's drive takes the rest of the step.
                         stopped_by_contact = drive_rest(s, x, cmd)?;
@@ -3106,13 +3110,14 @@ fn reach_placed(s: &mut Session, p: &Value) -> Result<Value> {
     {
         // Onto the touch's curve where it stopped, else held as a slide holds it.
         let joined = match &r {
-            Ok(x) if curves => super::motion::contact_ride::join(s, &asked, x, &stop),
+            Ok(x) if curves => super::motion::contact_ride::join(s, &asked, x, &stop, &mut budget),
             _ => None,
         };
         if let Some((done, rd)) = joined {
             stopped_by_contact = done.stop;
             seeded.extend(done.moved);
             slid = Some(done.report);
+            alone = done.alone && !done.left;
             if done.left {
                 if let Ok(x) = &r {
                     stopped_by_contact = drive_rest(s, x, cmd)?;
@@ -3127,7 +3132,7 @@ fn reach_placed(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     // (Not while an axis is turned as well: each joint would trade the point against the turn.)
-    if let Some(stop) = stopped_by_contact.as_ref().filter(|_| axis.is_none()) {
+    if let Some(stop) = stopped_by_contact.as_ref().filter(|_| axis.is_none() && !alone) {
         seeded.extend(reach_on_past_a_contact(s, &asked, stop, &reached, bool_(p, "continuous") == Some(true)));
     }
     // Loops closed again from there, and where it ended up.

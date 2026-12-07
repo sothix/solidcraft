@@ -493,3 +493,43 @@ fn a_pin_slides_round_inside_a_pocket() {
     assert!(hj < -5.0 && hj > -6.0, "{hj}");
     clear(&mut s);
 }
+
+/// The probe with a grounded foil 0.05 thick far off in a contact set with H: the checks sample an
+/// eightieth of a millimetre, so the slide's drive of a step from J at 0° to -20° needs some 10000
+/// samples, more than one drive may take (4096). The step slides as far as they allow, says so, and
+/// the next goes on from there; riding the curve (curves on) needs no samples.
+#[test]
+fn a_slide_past_the_contact_check_budget_goes_as_far_as_it_allows_and_on_from_there() {
+    use crate::cmd::motion::contact_ride::counts;
+    for curves in [false, true] {
+        let mut s = probe(Extra::None);
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "component.create", json!({"name": "Foil"}));
+        run(&mut s, "solid.box", json!({"length": 20, "width": 0.05, "height": 4, "corner": [-80, 80, 0], "operation": "new", "body_name": "FoilB"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "occurrence.ground", json!({"occurrence": "Foil:1", "grounded": true}));
+        run(&mut s, "contact.create", json!({"occurrences": ["H", "Foil"], "name": "HF"}));
+        counts::curves(curves);
+        let (mut hj, mut budgeted, mut steps) = (value(&mut s, "HJ"), 0, 0);
+        let last = loop {
+            let r = reach(&mut s, -20.0, json!({"slide": true}));
+            steps += 1;
+            clear(&mut s);
+            let now = value(&mut s, "HJ");
+            if r["reached"] == true {
+                break r;
+            }
+            assert!(r["stopped_by_budget"]["budget"] == "samples" && r["slid"]["held"].is_array(), "{curves} step {steps}: {r}");
+            assert!(r["stopped_by_contact"].is_null() && r["slid"]["stopped_by_held_loop"].is_null(), "{r}");
+            assert!(now < hj - 0.1, "{curves} step {steps}: J from {hj} to {now}: {r}");
+            assert!(steps < 8, "{curves} step {steps}: {r}");
+            (hj, budgeted) = (now, budgeted + 1);
+        };
+        counts::curves(true);
+        assert!(curves || budgeted > 0, "the slide's drive needed no more than one drive may take");
+        // J where it was sent, H where the held distance has it.
+        let d = held(&last)[0]["distance"].as_f64().unwrap_or(f64::NAN);
+        let (hj, hh) = (value(&mut s, "HJ"), value(&mut s, "HH"));
+        assert!((hj + 20.0).abs() < 1e-6 && (hh - th_edge(hj, d)).abs() < 1e-5, "{curves}: J {hj}, H {hh}, by hand {}: {last}", th_edge(hj, d));
+    }
+}

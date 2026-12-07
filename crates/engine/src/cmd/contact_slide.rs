@@ -24,7 +24,7 @@ use solidcraft_kernel::api::record::Vec3;
 
 use super::contact_sweep::{ContactGeometry, Spent};
 use crate::params::bad;
-use crate::schema::joints::{ContactStop, HeldTouch, SlideReport};
+use crate::schema::joints::{BudgetStop, ContactStop, HeldTouch, SlideReport};
 use crate::{EngineError, Session};
 
 /// The halvings that find where a held touch ran off its feature, between two positions checked.
@@ -313,6 +313,8 @@ pub(crate) struct Slid {
     pub(crate) stop: Option<ContactStop>,
     /// The design's joints it moved.
     pub(crate) moved: Vec<u64>,
+    /// Where a contact check ran out of its budget: it stopped at the last position checked clear.
+    pub(crate) budget: Option<BudgetStop>,
 }
 
 /// After a reach stopped on `stop` (where `s` stands): holds the touch and goes on toward `asked`
@@ -337,6 +339,7 @@ fn slide_from(s: &mut Session, asked: &joints::Reach, stop: &ContactStop) -> Opt
     let mut stop = stop.clone();
     let mut last = Some(stop.clone());
     let mut moved = BTreeSet::new();
+    let mut budget = None;
     for round in 0..ROUNDS {
         // Another contact of two parts already held: it stops there.
         if held.iter().any(|h| (h.report.a == stop.a && h.report.b == stop.b) || (h.report.a == stop.b && h.report.b == stop.a)) {
@@ -372,7 +375,7 @@ fn slide_from(s: &mut Session, asked: &joints::Reach, stop: &ContactStop) -> Opt
             }
             break (now, done?);
         };
-        let Trial::Driven { t, stopped, feature_end, held_loop } = done else {
+        let Trial::Driven { t, stopped, feature_end, held_loop, budget: ran } = done else {
             report.nothing_left_free = Some([stop.a.clone(), stop.b.clone()]);
             break;
         };
@@ -392,6 +395,11 @@ fn slide_from(s: &mut Session, asked: &joints::Reach, stop: &ContactStop) -> Opt
         }
         report.held.extend(now[held.len()..].iter().map(|h| h.report.clone()));
         held = now;
+        if ran.is_some() {
+            // Short of all else that would stop it: the next step goes on from here.
+            (budget, last) = (ran, None);
+            break;
+        }
         match (stopped, feature_end) {
             (Some(next), _) => {
                 stop = next.clone();
@@ -412,7 +420,7 @@ fn slide_from(s: &mut Session, asked: &joints::Reach, stop: &ContactStop) -> Opt
             }
         }
     }
-    Some(Slid { report, stop: last, moved: moved.into_iter().collect() })
+    Some(Slid { report, stop: last, moved: moved.into_iter().collect(), budget })
 }
 
 /// The touches of the two parts `stop` names, where `s` stands, as holds: one list per place they
@@ -456,7 +464,8 @@ enum Trial {
     /// Driven: the trial session where it ended, the contact that stopped it, and where a held
     /// touch ran off its feature (the fraction, and which hold).
     /// `held_loop`: the hold whose loop the reach on the trial stopped on short of the target.
-    Driven { t: Box<Session>, stopped: Option<ContactStop>, feature_end: Option<(f64, usize)>, held_loop: Option<usize> },
+    /// `budget`: where a contact check ran out of its budget, short of the rest.
+    Driven { t: Box<Session>, stopped: Option<ContactStop>, feature_end: Option<(f64, usize)>, held_loop: Option<usize>, budget: Option<BudgetStop> },
 }
 
 /// Drives the reach on a copy of `s` with `holds` held as joints (their distances taken where
@@ -504,7 +513,8 @@ fn drive(s: &Session, asked: &joints::Reach, holds: &mut [Hold], geometry: &Cont
         bodies: RefCell::default(),
         off: Cell::default(),
     };
-    let (out, _) = match super::drive_holding(&mut t, &want, &BTreeSet::new(), false, Some(&holds)) {
+    // Past a contact check's budget, to the last position checked clear.
+    let (out, _) = match super::drive_holding(&mut t, &want, &BTreeSet::new(), true, Some(&holds)) {
         Ok(done) => done,
         Err(e) => return no(&format!("the drive: {e}")),
     };
@@ -523,7 +533,8 @@ fn drive(s: &Session, asked: &joints::Reach, holds: &mut [Hold], geometry: &Cont
         Some(fraction) => Some((fraction, off?)),
         None => None,
     };
-    Some(Trial::Driven { t: Box::new(t), stopped, feature_end, held_loop })
+    let budget = out.get("stopped_by_budget").filter(|v| v.is_object()).map(|v| serde_json::from_value::<BudgetStop>(v.clone())).transpose().ok()?;
+    Some(Trial::Driven { t: Box::new(t), stopped, feature_end, held_loop, budget })
 }
 
 /// A touch a reach that followed a contact curve held, as a slide reports it: `touch` of the bodies

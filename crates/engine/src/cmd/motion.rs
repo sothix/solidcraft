@@ -753,6 +753,17 @@ pub(crate) fn drive_with_contact(s: &mut Session, want: &[(u64, Vec<f64>)], give
     drive_with_contact_within(s, want, given, false)
 }
 
+/// [`drive_with_contact`] stopping at the last placement checked clear where a contact check runs out
+/// of samples or work, as `joint.drive` with `stop_at_budget` does: a reach's step goes as far as the
+/// checks allow, and the next goes on from there.
+pub(crate) fn drive_with_contact_to_budget(
+    s: &mut Session,
+    want: &[(u64, Vec<f64>)],
+    given: &BTreeSet<(u64, usize)>,
+) -> Result<(Value, joints::Solution)> {
+    drive_with_contact_within(s, want, given, true)
+}
+
 /// [`drive_with_contact`], which with `stop_at_budget` stops at the last placement checked clear
 /// where a contact check runs out of samples or work, rather than failing (#5963):
 /// `stopped_by_budget` {budget, fraction}.
@@ -947,7 +958,9 @@ fn drive_holding(
                 lo = hi;
             }
             if ran.is_some() {
+                // Short of where a held touch ran off its feature, if it did.
                 budget_lo = Some(lo);
+                feature_end = None;
             }
             if let Some((lo, hi, hits)) = bracket {
                 // Where `s` stands, and the solve that put it there.

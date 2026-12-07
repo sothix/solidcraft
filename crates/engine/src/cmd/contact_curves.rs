@@ -719,6 +719,11 @@ pub(crate) struct Curve {
     pub(crate) pieces: Vec<PieceInfo>,
     pub(crate) ends: [End; 2],
     pub(crate) closed: bool,
+    /// Per value, a turn (2π) where it is an angle: values a turn apart are the same place.
+    pub(crate) periods: [Option<f64>; 2],
+    /// Where the curve is closed, what follows its last node: its first, moved on by this (whole
+    /// turns of an angle, where the loop goes round with it; 0 where it closes on itself).
+    pub(crate) wrap: [f64; 2],
     /// The next step each way (scaled mm).
     steps: [f64; 2],
     /// Placements it took so far.
@@ -750,6 +755,7 @@ impl Curve {
         let (x, _) = root_on_line(&mut rig, &sc, x0, here.normal, here.slope, SEED_REACH, NODE_TOL, 60).ok_or(Uncovered::NoTouch)?;
         pieces.clear();
         let seed = node_at(&mut rig, &sc, &mut pieces, x).ok_or(Uncovered::Singular)?;
+        let periods = coords.map(|(id, i)| s.doc.assembly.joints.iter().find(|j| j.id == id).is_some_and(|j| j.kind.is_angle(i)).then_some(2.0 * PI));
         Ok(Curve {
             pair: pair.clone(),
             coords,
@@ -760,6 +766,8 @@ impl Curve {
             pieces,
             ends: [End::Open; 2],
             closed: false,
+            periods,
+            wrap: [0.0; 2],
             steps: [FIRST_STEP; 2],
             placements: rig.placements,
         })
@@ -799,10 +807,27 @@ impl Curve {
         usize::try_from(seg + self.front as i64).ok().filter(|i| *i < self.segments())
     }
 
-    /// The two nodes of segment `i` (an index into `nodes`).
-    fn ends_of(&self, i: usize) -> Option<(&Node, &Node)> {
+    /// The two nodes of segment `i` (an index into `nodes`): the closing one, from the last node to
+    /// the first, has the first moved on by [`Curve::wrap`].
+    fn ends_of(&self, i: usize) -> Option<(Node, Node)> {
         let n = self.nodes.len();
-        Some((self.nodes.get(i)?, self.nodes.get((i + 1) % n.max(1))?))
+        let a = *self.nodes.get(i)?;
+        let mut b = *self.nodes.get((i + 1) % n.max(1))?;
+        if i + 1 == n {
+            b.at = add(b.at, self.wrap);
+        }
+        Some((a, b))
+    }
+
+    /// The whole turns of the curve's angles to add to `at` to bring it nearest `near`.
+    fn turns_toward(&self, at: [f64; 2], near: [f64; 2]) -> [f64; 2] {
+        let mut out = at;
+        for (k, p) in self.periods.iter().enumerate() {
+            if let Some(p) = p {
+                out[k] += p * ((near[k] - at[k]) / p).round();
+            }
+        }
+        out
     }
 
     /// Bytes it takes.
@@ -815,8 +840,19 @@ impl Curve {
     pub(crate) fn extend(&mut self, s: &Session, dir: Dir, nodes: usize) -> Result<Extended, Uncovered> {
         let ground = Ground::of(s);
         let mut rig = Rig::new(&ground, s, &self.pair, &self.coords)?;
+        Ok(self.extend_in(&mut rig, &limits_of(&s.doc, &self.coords), dir, nodes))
+    }
+
+    /// A rig for this curve's pair and values, laid out from `ground` ([`Ground::of`] the session
+    /// as it stands): what [`Curve::extend_in`] and [`Curve::settle_in`] place.
+    pub(crate) fn rig<'a>(&self, ground: &'a Ground, s: &Session) -> Result<Rig<'a>, Uncovered> {
+        Rig::new(ground, s, &self.pair, &self.coords)
+    }
+
+    /// [`Curve::extend`] on a rig laid out already ([`Curve::rig`]), the joints' limits `limits`.
+    pub(crate) fn extend_in(&mut self, rig: &mut Rig, limits: &[Option<(f64, f64)>; 2], dir: Dir, nodes: usize) -> Extended {
+        let limits = *limits;
         let sc = self.scaled();
-        let limits = limits_of(&s.doc, &self.coords);
         // A limit that stopped it has moved on past its end: it goes on.
         if let (End::Limit { coord, .. }, Some(tip)) = (self.ends[dir.index()], self.tip(dir)) {
             let v = tip.at[coord];
@@ -826,14 +862,14 @@ impl Curve {
         }
         let (n0, p0) = (self.nodes.len(), rig.placements);
         while self.nodes.len() < n0 + nodes && self.ends[dir.index()] == End::Open && !self.closed && self.nodes.len() < MAX_NODES {
-            match self.step(&mut rig, &sc, dir, &limits) {
+            match self.step(rig, &sc, dir, &limits) {
                 Stepped::Added => {}
                 Stepped::Closed | Stepped::Ended => break,
             }
         }
         let placements = rig.placements - p0;
         self.placements += placements;
-        Ok(Extended { added: self.nodes.len() - n0, placements, end: self.ends[dir.index()], closed: self.closed })
+        Extended { added: self.nodes.len() - n0, placements, end: self.ends[dir.index()], closed: self.closed }
     }
 
     /// Puts `between` (in the curve's order) and then `last` at the `dir` end.
@@ -862,18 +898,27 @@ impl Curve {
         let t = mul(tip.tangent(), dir.sign());
         let p0 = sc.scaled(tip.at);
         let mut h = self.steps[d];
-        // Round to where it started: the other end just ahead.
+        // Round to where it started: the other end just ahead, or a whole turn of an angle on from it.
         if self.nodes.len() >= 3
             && let Some(other) = self.tip(dir.other()).copied()
         {
-            let to = sub(sc.scaled(other.at), p0);
+            let ahead = Node { at: self.turns_toward(other.at, tip.at), ..other };
+            let to = sub(sc.scaled(ahead.at), p0);
             let apart = norm(to);
             if other.piece == tip.piece && apart <= 1.5 * h && dot(to, t) > 0.7 * apart {
-                let (a, b) = if dir == Dir::Forward { (tip, other) } else { (other, tip) };
+                // From the last node to the first, moved on to follow it.
+                let (a, b, wrap) = match dir {
+                    Dir::Forward => (tip, ahead, sub(ahead.at, other.at)),
+                    Dir::Back => {
+                        let wrap = sub(other.at, ahead.at);
+                        (other, Node { at: add(tip.at, wrap), ..tip }, wrap)
+                    }
+                };
                 if let Some((between, _)) = fill(rig, sc, &mut self.pieces, &a, &b, PREDICT_BANDS * sc.target / TARGET_BANDS, SPLITS) {
                     // Between the last node and the first, in the curve's order.
                     self.nodes.extend(between);
                     self.closed = true;
+                    self.wrap = wrap;
                     return Stepped::Closed;
                 }
             }
@@ -992,21 +1037,28 @@ impl Curve {
         Built { nodes: nodes.len().saturating_sub(1), length, end: self.ends[dir.index()], tip, closed: self.closed }
     }
 
-    /// The place on the curve nearest the values `at`, and how far it is (scaled mm).
+    /// The place on the curve nearest the values `at`, and how far it is (scaled mm). An angle a whole
+    /// number of turns away is the same place.
     pub(crate) fn locate(&self, at: [f64; 2]) -> Option<(Where, f64)> {
         let sc = self.scaled();
-        let x = sc.scaled(at);
-        let mut best: Option<(usize, f64, f64)> = None;
+        // The segments by how near they can come (the cubic keeps within its chord's length of its
+        // ends), nearest first: the rest are not looked at once one is nearer than they can come.
+        let mut order: Vec<(f64, usize, [f64; 2])> = Vec::with_capacity(self.segments());
         for i in 0..self.segments() {
             let (a, b) = self.ends_of(i)?;
+            let x = sc.scaled(self.turns_toward(at, a.at));
             let (pa, pb) = (sc.scaled(a.at), sc.scaled(b.at));
             let chord = norm(sub(pb, pa));
-            // The cubic keeps within a quarter of its chord of the chord's middle and ends.
-            let near = norm(sub(x, pa)).min(norm(sub(x, pb))) - chord;
+            order.push((norm(sub(x, pa)).min(norm(sub(x, pb))) - chord, i, x));
+        }
+        order.sort_unstable_by(|p, q| p.0.total_cmp(&q.0));
+        let mut best: Option<(usize, f64, f64)> = None;
+        for (near, i, x) in order {
             if best.is_some_and(|(_, _, d)| near > d) {
-                continue;
+                break;
             }
-            let at_u = |u: f64| norm(sub(hermite(&sc, a, b, u).0, x));
+            let (a, b) = self.ends_of(i)?;
+            let at_u = |u: f64| norm(sub(hermite(&sc, &a, &b, u).0, x));
             let mut u_best = 0.0;
             let mut d_best = f64::INFINITY;
             for k in 0..=8 {
@@ -1043,11 +1095,11 @@ impl Curve {
     /// segment yet.
     pub(crate) fn near(&self, at: [f64; 2]) -> f64 {
         let sc = self.scaled();
-        let start = self.nodes.front().map_or(f64::INFINITY, |n| norm(sub(sc.scaled(n.at), sc.scaled(at))));
+        let start = self.nodes.front().map_or(f64::INFINITY, |n| norm(sub(sc.scaled(n.at), sc.scaled(self.turns_toward(at, n.at)))));
         self.locate(at).map_or(start, |(_, d)| d.min(start))
     }
 
-    fn segment(&self, w: Where) -> Option<(&Node, &Node)> {
+    fn segment(&self, w: Where) -> Option<(Node, Node)> {
         self.ends_of(self.index(w.seg)?)
     }
 
@@ -1055,7 +1107,7 @@ impl Curve {
     pub(crate) fn point(&self, w: Where) -> Option<[f64; 2]> {
         let sc = self.scaled();
         let (a, b) = self.segment(w)?;
-        Some(sc.raw(hermite(&sc, a, b, w.u).0))
+        Some(sc.raw(hermite(&sc, &a, &b, w.u).0))
     }
 
     /// The unit direction the curve runs forward at a place (scaled), and its normal toward the
@@ -1063,7 +1115,7 @@ impl Curve {
     fn frame_at(&self, w: Where) -> Option<([f64; 2], [f64; 2])> {
         let sc = self.scaled();
         let (a, b) = self.segment(w)?;
-        let rate = hermite(&sc, a, b, w.u).1;
+        let rate = hermite(&sc, &a, &b, w.u).1;
         let l = norm(rate);
         let t = if l > 0.0 { mul(rate, 1.0 / l) } else { a.tangent() };
         Some((t, [-t[1], t[0]]))
@@ -1110,16 +1162,21 @@ impl Curve {
         let n = self.segments();
         let mut i = self.index(from.seg)?;
         let mut u0 = from.u;
-        let done = |i: usize, u: f64, clip: Option<Clip>| Some(Advanced { to: Where { seg: self.stable(i), u }, at: self.point(Where { seg: self.stable(i), u })?, clip });
+        // Round a closed curve past its last node the angles go on by its wrap.
+        let mut shift = [0.0; 2];
+        let done = |i: usize, u: f64, shift: [f64; 2], clip: Option<Clip>| {
+            let to = Where { seg: self.stable(i), u };
+            Some(Advanced { to, at: add(self.point(to)?, shift), clip })
+        };
         for _ in 0..=n {
             let (a, b) = self.ends_of(i)?;
             if a.knot {
-                return done(i, if forward { 0.0 } else { 1.0 }, Some(Clip::Knot));
+                return done(i, if forward { 0.0 } else { 1.0 }, shift, Some(Clip::Knot));
             }
             let ue = if forward { 1.0 } else { 0.0 };
-            let value = |u: f64| sc.raw(hermite(&sc, a, b, u).0);
+            let value = |u: f64| add(sc.raw(hermite(&sc, &a, &b, u).0), shift);
             let going = |u: f64| {
-                let r = hermite(&sc, a, b, u).1;
+                let r = hermite(&sc, &a, &b, u).1;
                 r[c] / sc.scale[c] * if forward { 1.0 } else { -1.0 } * toward
             };
             let outside = |p: [f64; 2]| (0..2).find(|k| limits[*k].is_some_and(|(lo, hi)| p[*k] < lo || p[*k] > hi));
@@ -1134,7 +1191,7 @@ impl Curve {
                         let m = 0.5 * (lo + hi);
                         if outside(value(m)).is_some() { hi = m } else { lo = m }
                     }
-                    return done(i, lo, Some(Clip::Limit(lim)));
+                    return done(i, lo, shift, Some(Clip::Limit(lim)));
                 }
                 if (value(prev)[c] - v) * (p[c] - v) <= 0.0 {
                     let (mut lo, mut hi) = (prev, u);
@@ -1142,7 +1199,7 @@ impl Curve {
                         let m = 0.5 * (lo + hi);
                         if (value(lo)[c] - v) * (value(m)[c] - v) <= 0.0 { hi = m } else { lo = m }
                     }
-                    return done(i, 0.5 * (lo + hi), None);
+                    return done(i, 0.5 * (lo + hi), shift, None);
                 }
                 if going(u) < 0.0 {
                     let (mut lo, mut hi) = (prev, u);
@@ -1150,26 +1207,32 @@ impl Curve {
                         let m = 0.5 * (lo + hi);
                         if going(m) < 0.0 { hi = m } else { lo = m }
                     }
-                    return done(i, 0.5 * (lo + hi), Some(Clip::Fold));
+                    return done(i, 0.5 * (lo + hi), shift, Some(Clip::Fold));
                 }
                 prev = u;
             }
             // On to the next segment.
             if forward {
                 if i + 1 >= n && !self.closed {
-                    return done(i, 1.0, Some(Clip::End));
+                    return done(i, 1.0, shift, Some(Clip::End));
+                }
+                if i + 1 == n {
+                    shift = add(shift, self.wrap);
                 }
                 i = (i + 1) % n;
                 u0 = 0.0;
             } else {
                 if i == 0 && !self.closed {
-                    return done(i, 0.0, Some(Clip::End));
+                    return done(i, 0.0, shift, Some(Clip::End));
+                }
+                if i == 0 {
+                    shift = sub(shift, self.wrap);
                 }
                 i = (i + n - 1) % n;
                 u0 = 1.0;
             }
         }
-        done(i, u0, Some(Clip::NotOnCurve))
+        done(i, u0, shift, Some(Clip::NotOnCurve))
     }
 
     /// The place on the curve with `fix`'s value held, the other found by placing the mechanism until
@@ -1184,6 +1247,11 @@ impl Curve {
     pub(crate) fn settle_to(&self, s: &Session, fix: Fix, guess: [f64; 2], gap: Option<f64>) -> Result<Settled, NoSettle> {
         let ground = Ground::of(s);
         let mut rig = Rig::new(&ground, s, &self.pair, &self.coords).map_err(NoSettle::Uncovered)?;
+        self.settle_in(&mut rig, fix, guess, gap)
+    }
+
+    /// [`Curve::settle_to`] on a rig laid out already ([`Curve::rig`]): a drag keeps one.
+    pub(crate) fn settle_in(&self, rig: &mut Rig, fix: Fix, guess: [f64; 2], gap: Option<f64>) -> Result<Settled, NoSettle> {
         let sc = Scaled { scale: self.scale, target: gap.unwrap_or(self.target) };
         let (c, o) = (fix.coord(), 1 - fix.coord());
         let (w, _) = self.locate(guess).ok_or(NoSettle::NoRoot)?;
@@ -1198,7 +1266,7 @@ impl Curve {
         let mut dir = [0.0; 2];
         dir[o] = n[o].signum();
         let p0 = rig.placements;
-        let (x, gap) = root_on_line(&mut rig, &sc, sc.scaled(start), dir, slope, SEED_REACH, SETTLE_TOL, SETTLE_PLACEMENTS).ok_or(NoSettle::NoRoot)?;
+        let (x, gap) = root_on_line(rig, &sc, sc.scaled(start), dir, slope, SEED_REACH, SETTLE_TOL, SETTLE_PLACEMENTS).ok_or(NoSettle::NoRoot)?;
         let placements = rig.placements - p0;
         let at = sc.raw(x);
         // Where it stands now: the last place measured is not always the root.

@@ -10,7 +10,7 @@ use super::slide_tests::{A, B, Extra, FACE_X, K0, POCKET, RC, RP, RPIN, RS, S0, 
 use super::tests::run;
 use crate::Session;
 use crate::cmd::motion::contact_curves::{
-    Clip, ContactCurves, Coord, Curve, Dir, End, Fix, Kind, NoSettle, Node, Pair, Slope, Stops, Uncovered, fingerprint, limits_of, motions,
+    Clip, ContactCurves, Coord, Curve, Dir, End, Fix, Ground, Kind, NoSettle, Node, Pair, Slope, Stops, Uncovered, Where, fingerprint, limits_of, motions,
 };
 use crate::schema::joints::ContactStop;
 use solidcraft_feature_contact::Shape;
@@ -541,4 +541,84 @@ fn the_hand_formulas_here_are_the_probes() {
     assert!(((RP - RPIN) - (p.0 - q.0).det_hypot(p.1 - q.1) - 0.001).abs() < 1e-12);
     assert!((outside_h(S0) - (FACE_X - S0.0)).abs() < 1e-12);
     assert!((off_catch(22.0, super::slide_tests::th_catch(22.0, RS + RC + 0.001, -24.6), 0.001)).abs() < 1e-9);
+}
+
+/// A cam (a disc r 10 at the origin, turning about (3, 0): "HC") and an arm turning about
+/// `ARM` ("HA") whose pin r 2 (at (0, 12.001), over the arm's own layer) rides on it, 0.001 off it as
+/// built.
+const ARM: (f64, f64) = (-30.0, 12.001);
+const CAM_PIVOT: (f64, f64) = (3.0, 0.0);
+
+fn cam() -> Session {
+    let mut s = Session::default();
+    let mut r = |cmd: &str, p: Value| {
+        run(&mut s, cmd, p);
+    };
+    r("component.create", json!({"name": "Base"}));
+    r("solid.box", json!({"length": 80, "width": 60, "height": 4, "corner": [-40, -30, -10], "operation": "new", "body_name": "BaseB"}));
+    r("component.activate", json!({"component": 0}));
+    r("occurrence.ground", json!({"occurrence": "Base:1", "grounded": true}));
+    r("component.create", json!({"name": "Cam"}));
+    r("solid.cylinder", json!({"radius": 10, "height": 3.5, "base": [0, 0, 0], "axis": [0, 0, 1], "operation": "new", "body_name": "CamB"}));
+    r("component.activate", json!({"component": 0}));
+    r("component.create", json!({"name": "Arm"}));
+    r("solid.box", json!({"length": 30, "width": 4, "height": 4, "corner": [-30, 10.001, 4], "operation": "new", "body_name": "ArmB"}));
+    r("solid.cylinder", json!({"radius": 2, "height": 8, "base": [0, 12.001, 0], "axis": [0, 0, 1], "operation": "join", "targets": ["ArmB"]}));
+    r("component.activate", json!({"component": 0}));
+    let hinge = |b: &str, (x, y): (f64, f64), name: &str| json!({"type": "revolute", "a": "Base", "b": b, "at": {"occurrence": "Base", "point": [x, y, 0], "z": [0, 0, 1]}, "name": name});
+    r("joint.as_built", hinge("Cam", CAM_PIVOT, "HC"));
+    r("joint.as_built", hinge("Arm", ARM, "HA"));
+    r("contact.create", json!({"occurrences": ["Arm", "Cam"], "name": "AC"}));
+    r("contact.enable_sets", json!({"enabled": true}));
+    s
+}
+
+#[test]
+fn a_curve_round_a_whole_turn_closes_a_turn_on_from_where_it_started() {
+    // The cam turns right round with the pin on it: the curve comes back to its start with the cam's
+    // angle a turn on, the arm's where it was.
+    let s = cam();
+    let p = pair(&s, "Arm", "Cam");
+    let coords = [coord(&s, "HA"), coord(&s, "HC")];
+    let m = motions(&s, &p, &coords).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(m.moving.len(), 2, "{m:?}");
+    let mut c = Curve::start(&s, &p, coords, [m.moving[0].1, m.moving[1].1], [0.0, 0.0]).unwrap_or_else(|e| panic!("{e:?}"));
+    let d = c.target;
+    for _ in 0..100 {
+        let e = c.extend(&s, Dir::Forward, 50).unwrap_or_else(|e| panic!("{e:?}"));
+        if e.closed || e.added == 0 {
+            break;
+        }
+    }
+    assert!(c.closed, "{:?} {:?}", c.built(Dir::Forward), c.ends);
+    let turn = 2.0 * std::f64::consts::PI;
+    assert!(c.wrap[0] == 0.0 && (c.wrap[1].abs() - turn).abs() < 1e-12, "{:?}", c.wrap);
+    // The closing segment runs into the first node a turn on.
+    let (lo, hi) = c.span();
+    let first = c.node(lo).copied().unwrap_or_else(|| panic!("no first"));
+    let end = c.point(Where { seg: hi, u: 1.0 }).unwrap_or_else(|| panic!("no end"));
+    assert!((end[0] - first.at[0]).abs() < 1e-12 && (end[1] - first.at[1] - c.wrap[1]).abs() < 1e-12, "{end:?} {first:?}");
+    // On the hand curve all the way round.
+    for n in nodes(&c) {
+        let (pin, centre) = (rot((0.0, 12.001), ARM, n.at[0].to_degrees()), rot((0.0, 0.0), CAM_PIVOT, n.at[1].to_degrees()));
+        let off = (pin.0 - centre.0).det_hypot(pin.1 - centre.1) - 12.0 - d;
+        assert!(off.abs() < HAND, "{:?}: {off}", deg(n.at));
+    }
+    // A place a turn off is the same place.
+    let n = c.node(lo + 5).copied().unwrap_or_else(|| panic!("no node"));
+    let (w, dist) = c.locate([n.at[0], n.at[1] - turn]).unwrap_or_else(|| panic!("not found"));
+    assert!(dist < 1e-9 && w.seg == lo + 5 && w.u.abs() < 1e-6, "{w:?} {dist}");
+    // Advancing the cam on past the last node goes on round, a turn on.
+    let last = c.node(hi).copied().unwrap_or_else(|| panic!("no last"));
+    let (w, _) = c.locate(last.at).unwrap_or_else(|| panic!("not found"));
+    let want = first.at[1] + c.wrap[1] + 0.1 * c.wrap[1].signum();
+    let ahead = c.advance(w, Fix::Q(want), &[None, None]).unwrap_or_else(|| panic!("no advance"));
+    assert!(ahead.clip.is_none() && (ahead.at[1] - want).abs() < 1e-9, "{ahead:?}");
+    let settled = c.settle(&s, Fix::Q(ahead.at[1]), ahead.at).unwrap_or_else(|e| panic!("{e:?}"));
+    assert!((settled.gap - d).abs() <= 1e-9 && settled.clear, "{settled:?}");
+    // The same on a rig laid out once, as a drag would keep it.
+    let ground = Ground::of(&s);
+    let mut rig = c.rig(&ground, &s).unwrap_or_else(|e| panic!("{e:?}"));
+    let again = c.settle_in(&mut rig, Fix::Q(ahead.at[1]), ahead.at, None).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(again.at, settled.at);
 }

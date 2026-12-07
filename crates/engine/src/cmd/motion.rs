@@ -1,5 +1,6 @@
 //! Contact Sets, Motion Study and Exploded views.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::cell::{Cell, OnceCell};
 use std::collections::{BTreeMap, BTreeSet};
@@ -891,16 +892,16 @@ fn drive_holding(
     if let Some(cache) = cache.filter(|cache| cache.has_pairs()) {
         let mut end = s.scratch();
         set(&mut end, 1.0);
-        // With `stop_at_budget`, the samples the budgets allow are taken (at the spacing the
-        // motion needs), and a check that runs out stops the drive at the last clear one.
-        let (samples, allowed) = if stop_at_budget {
-            let (required, allowed) = cache.samples_within(s, &end)?;
-            (required, allowed.min(required))
-        } else {
-            let n = cache.samples(s, &end)?;
-            (n, n)
-        };
-        let samples = samples.max(1);
+        // The positions checked are spaced by how far the pairs move against each other between two
+        // ([`contact_sweep::ContactGeometry::stretch_share`]), never closer than the even spacing of
+        // `samples_within`, so a drive checks no more of them than that count. Past what the budgets
+        // allow, with `stop_at_budget` it stops at the last clear one, else it is refused.
+        let (required, budget) = cache.samples_within(s, &end)?;
+        #[cfg(test)]
+        let allowed = contact_ride::counts::checks_allowed(budget);
+        #[cfg(not(test))]
+        let allowed = budget;
+        let finest = 1.0 / required.max(1) as f64;
         let mut spent = contact_sweep::Spent::default();
         // `s` still stands at t = 0, where it was placed before the geometry was made.
         let overlaps = |s: &Session, spent: &mut contact_sweep::Spent, all: bool, ran: &mut Option<&'static str>| match cache.overlaps(s, spent, all)
@@ -916,16 +917,65 @@ fn drive_holding(
         if overlaps(s, &mut spent, false, &mut ran)?.is_some_and(|o| o.is_empty()) {
             let mut lo = 0.0;
             let mut bracket = None;
-            for sample in 1..=samples {
-                let hi = sample as f64 / samples as f64;
-                if sample > allowed {
-                    ran = Some(if samples > allowed && allowed < contact_sweep::MAX_SAMPLES { "work" } else { "samples" });
+            // Where the last position checked has the bodies and the joints' values.
+            let (mut at, mut was) = (cache.frames(s)?, joint_values(s));
+            // How far on the next position goes: guessed from the whole move, then from the last stretch.
+            let whole = stretch(&cache, &[&at, &cache.frames(&end)?], &[&was, &joint_values(&end)]);
+            let mut ahead = if whole > 0.0 { (0.9 / whole).min(1.0) } else { 1.0 };
+            let mut checked = 0;
+            // The last stretch was cut where a joint turns back: the next is not let grow across it.
+            let mut turned_back = false;
+            while lo < 1.0 {
+                if checked >= allowed {
+                    if !stop_at_budget {
+                        set(s, 0.0);
+                        return Err(contact_sweep::over_budget(budget));
+                    }
+                    ran = Some(if budget < contact_sweep::MAX_SAMPLES { "work" } else { "samples" });
                     break;
                 }
-                set(s, hi);
-                let mut hi = hi;
+                let next = lo + ahead.max(finest);
+                let mut hi = if next >= 1.0 - 1e-9 * finest { 1.0 } else { next };
+                // A stretch longer than the even spacing is judged through its middle too, placed first
+                // so that the drive stands at the end checked: the motion between placements half a
+                // stretch apart is taken as smooth, each joint's value going one way and the pairs'
+                // travel given by the two chords. Where a joint turns back, or the pairs move too far,
+                // a shorter stretch, down to the even spacing.
+                let (frames, values, share) = loop {
+                    let halves = hi - lo > finest * (1.0 + 1e-9);
+                    let middle = if halves {
+                        set(s, 0.5 * (lo + hi));
+                        #[cfg(test)]
+                        contact_ride::counts::middle();
+                        Some((cache.frames(s)?, joint_values(s)))
+                    } else {
+                        None
+                    };
+                    set(s, hi);
+                    let (frames, values) = (cache.frames(s)?, joint_values(s));
+                    let Some((mf, mv)) = middle else {
+                        let share = stretch(&cache, &[&at, &frames], &[&was, &values]);
+                        break (frames, values, share);
+                    };
+                    if !one_way(&was, &mv, &values) {
+                        hi = (0.5 * (lo + hi)).max(lo + finest);
+                        turned_back = true;
+                        continue;
+                    }
+                    let share = stretch(&cache, &[&at, &mf, &frames], &[&was, &mv, &values]);
+                    if share > 1.0 {
+                        hi = lo + ((hi - lo) * (0.9 / share).min(0.5)).max(finest);
+                        continue;
+                    }
+                    break (frames, values, share);
+                };
+                checked += 1;
+                #[cfg(test)]
+                contact_ride::counts::checked();
+                let grow = if share > 0.0 { (0.9 / share).min(2.0) } else { 2.0 };
+                ahead = (hi - lo) * if std::mem::take(&mut turned_back) { grow.min(1.0) } else { grow };
                 if let Some(holds) = holds {
-                    match holds.state(&cache.frames(s)?) {
+                    match holds.state(&frames) {
                         contact_slide::State::On => {}
                         contact_slide::State::Broken => return Err(contact_slide::broken()),
                         contact_slide::State::Off => {
@@ -955,7 +1005,7 @@ fn drive_holding(
                 if feature_end.is_some() {
                     break;
                 }
-                lo = hi;
+                (lo, at, was) = (hi, frames, values);
             }
             if ran.is_some() {
                 // Short of where a held touch ran off its feature, if it did.
@@ -1051,6 +1101,40 @@ fn drive_holding(
         out["stopped_by_feature_end"] = json!({"fraction": fraction});
     }
     Ok((out, sol))
+}
+
+/// The values of the design's joints, in order, each marked whether it is an angle (a value the file
+/// leaves out is 0): what a stretch of a drive turns, and whether a joint turns back in it, is read off
+/// them.
+fn joint_values(s: &Session) -> Vec<(bool, f64)> {
+    let mut out = Vec::new();
+    for joint in s.doc.assembly.joints.iter().filter(|j| !j.suppressed) {
+        for index in 0..joint.kind.dofs().len() {
+            out.push((joint.kind.is_angle(index), joint.values.get(index).copied().unwrap_or(0.0)));
+        }
+    }
+    out
+}
+
+/// Whether every joint's value goes one way from `a` through `m` to `b` (a change of a billionth or less
+/// either side is none).
+fn one_way(a: &[(bool, f64)], m: &[(bool, f64)], b: &[(bool, f64)]) -> bool {
+    a.iter().zip(m).zip(b).all(|((a, m), b)| {
+        let (there, back) = (m.1 - a.1, b.1 - m.1);
+        there * back >= 0.0 || there.abs().min(back.abs()) <= 1e-9
+    })
+}
+
+/// How much of one stretch of a drive the move through the positions of `path` (the bodies' frames and
+/// the joints' values at each, in order) takes: the pairs' share
+/// ([`contact_sweep::ContactGeometry::stretch_share`], each pair's travel longer by the arc of the turn), or
+/// the turn's share of [`contact_sweep::STRETCH_TURN`], the larger. Up to 1 the checks at its two ends
+/// cover it.
+fn stretch(cache: &contact_sweep::ContactGeometry, path: &[&[Mat]], values: &[&[(bool, f64)]]) -> f64 {
+    let turn: f64 = values.windows(2).map(|w| w[0].iter().zip(w[1]).filter(|(x, _)| x.0).map(|(x, y)| (x.1 - y.1).abs()).sum::<f64>()).sum();
+    let half = 0.5 * turn.min(std::f64::consts::PI);
+    let arc = if half > 1e-9 { half / half.det_sin() } else { 1.0 };
+    cache.stretch_share(path, arc).max(turn / contact_sweep::STRETCH_TURN)
 }
 
 /// The design a drive placed its last position in. It is held weakly: while it is remembered, no

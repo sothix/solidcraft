@@ -202,6 +202,41 @@ pub(crate) mod counts {
         pub(crate) static NEVER: Cell<bool> = const { Cell::new(false) };
         /// Steps a ride took to their end and found parts passing into each other there.
         static PASSED: Cell<usize> = const { Cell::new(0) };
+        /// Positions drives checked for contact.
+        static CHECKED: Cell<usize> = const { Cell::new(0) };
+        /// The most positions one drive may check for this test's thread: what the budgets allow
+        /// unless a test sets fewer.
+        static CHECKS: Cell<Option<usize>> = const { Cell::new(None) };
+        /// Middles of stretches drives placed (and did not check).
+        static MIDDLES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn checked() {
+        CHECKED.with(|c| c.set(c.get() + 1));
+    }
+
+    /// Positions drives checked for contact since the last call.
+    pub(crate) fn take_checked() -> usize {
+        CHECKED.with(|c| c.replace(0))
+    }
+
+    pub(crate) fn middle() {
+        MIDDLES.with(|c| c.set(c.get() + 1));
+    }
+
+    /// Middles of stretches drives placed since the last call.
+    pub(crate) fn take_middles() -> usize {
+        MIDDLES.with(|c| c.replace(0))
+    }
+
+    /// Lets a drive check at most `n` positions (`None`: what the budgets allow).
+    pub(crate) fn checks(n: Option<usize>) {
+        CHECKS.with(|c| c.set(n));
+    }
+
+    /// `allowed`, or fewer where a test set fewer.
+    pub(crate) fn checks_allowed(allowed: usize) -> usize {
+        CHECKS.with(|c| c.get()).map_or(allowed, |n| n.min(allowed))
     }
 
     pub(crate) fn passed() {

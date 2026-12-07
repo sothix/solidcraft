@@ -494,10 +494,12 @@ fn a_pin_slides_round_inside_a_pocket() {
     clear(&mut s);
 }
 
-/// The probe with a grounded foil 0.05 thick far off in a contact set with H: the checks sample an
-/// eightieth of a millimetre, so the slide's drive of a step from J at 0° to -20° needs some 10000
-/// samples, more than one drive may take (4096). The step slides as far as they allow, says so, and
-/// the next goes on from there; riding the curve (curves on) needs no samples.
+/// The probe with a grounded foil 0.05 thick far off in a contact set with H: spaced evenly at an
+/// eightieth of a millimetre, the slide's drive of a step from J at 0° to -20° would take some 10000
+/// positions, more than one drive may take (4096); spaced by how far the parts really move (the held
+/// pair by a quarter of the foil), some 3000, and the test lets a drive check 1000. The step slides as
+/// far as they allow, says so, and the next goes on from there; riding the curve (curves on) needs no
+/// samples.
 #[test]
 fn a_slide_past_the_contact_check_budget_goes_as_far_as_it_allows_and_on_from_there() {
     use crate::cmd::motion::contact_ride::counts;
@@ -510,6 +512,7 @@ fn a_slide_past_the_contact_check_budget_goes_as_far_as_it_allows_and_on_from_th
         run(&mut s, "occurrence.ground", json!({"occurrence": "Foil:1", "grounded": true}));
         run(&mut s, "contact.create", json!({"occurrences": ["H", "Foil"], "name": "HF"}));
         counts::curves(curves);
+        counts::checks(Some(1000));
         let (mut hj, mut budgeted, mut steps) = (value(&mut s, "HJ"), 0, 0);
         let last = loop {
             let r = reach(&mut s, -20.0, json!({"slide": true}));
@@ -526,6 +529,7 @@ fn a_slide_past_the_contact_check_budget_goes_as_far_as_it_allows_and_on_from_th
             (hj, budgeted) = (now, budgeted + 1);
         };
         counts::curves(true);
+        counts::checks(None);
         assert!(curves || budgeted > 0, "the slide's drive needed no more than one drive may take");
         // J where it was sent, H where the held distance has it.
         let d = held(&last)[0]["distance"].as_f64().unwrap_or(f64::NAN);

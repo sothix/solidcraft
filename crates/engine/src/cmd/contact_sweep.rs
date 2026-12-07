@@ -43,6 +43,17 @@ const OUT_OF_GAP_WORK: &str = "gaps exceed the work budget; check fewer parts or
 /// with how far the driven values travel, up to a cap): the loops were not followed to the end.
 pub(super) const OUT_OF_LOOP_WORK: &str = "motion exceeds the loop solver's work budget; drive the joint in smaller increments";
 
+/// The most the joints of a design may turn in one stretch of a drive between two positions checked (the
+/// sum of how far each angle value goes): a full turn ends where it starts, and over a turn this size a
+/// path is its chord to a thousandth.
+pub(super) const STRETCH_TURN: f64 = 10.0 * std::f64::consts::PI / 180.0;
+
+/// The error of a drive that needs more positions checked than the budgets allow: of samples where
+/// `allowed` is [`MAX_SAMPLES`], else of transforms.
+pub(super) fn over_budget(allowed: usize) -> crate::EngineError {
+    limit(if allowed < MAX_SAMPLES { OUT_OF_TRANSFORMS } else { OUT_OF_SAMPLES })
+}
+
 /// Which work cap an error is, for the checks that stop there with what they found instead of
 /// failing (#5963): `samples`, `intersections` or `work`; `None`: another error.
 pub(super) fn ran_out(e: &crate::EngineError) -> Option<&'static str> {
@@ -621,8 +632,10 @@ impl ContactGeometry {
         Ok(bounds)
     }
 
-    /// How many samples the motion from `start` to `end` needs (no part passes through another
-    /// between two), and how many the sampling and transform budgets allow.
+    /// How many samples the motion from `start` to `end` needs at most, spaced evenly (no part passes
+    /// through another between two, however far its joints carry it), and how many the sampling and
+    /// transform budgets allow. A drive spaces its positions by how far the pairs really move
+    /// ([`ContactGeometry::stretch_share`]), never closer than this.
     pub(super) fn samples_within(&self, start: &Session, end: &Session) -> Result<(usize, usize)> {
         let start_doc = start.doc.active_assembly();
         let end_doc = end.doc.active_assembly();
@@ -668,17 +681,35 @@ impl ContactGeometry {
         Ok((required.min(usize::MAX as f64) as usize, allowed))
     }
 
-    /// How many samples the motion from `start` to `end` needs, refused past the sampling and
-    /// transform budgets.
-    pub(super) fn samples(&self, start: &Session, end: &Session) -> Result<usize> {
-        let (required, allowed) = self.samples_within(start, end)?;
-        if required > MAX_SAMPLES {
-            return Err(limit(OUT_OF_SAMPLES));
+    /// How much of what one stretch of a drive may move its pairs the move through the frames of `path`
+    /// (its start, its end and any placements between, in order) takes: at most 1 for a stretch the
+    /// checks at its two ends cover. Of each pair, how far one body moves against the other
+    /// ([`ContactGeometry::relative_travel`], summed over the legs of the path), longer by `arc` for the
+    /// turn on the way, over the step plus the gap between their exact boxes at the start: starting at
+    /// least that gap apart, no point of one gets more than a step into the other, so none passes through
+    /// a body four steps thick. A pair that does not move against the other takes nothing.
+    pub(super) fn stretch_share(&self, path: &[&[Mat]], arc: f64) -> f64 {
+        let Some(from) = path.first() else { return 0.0 };
+        let mut most = 0.0_f64;
+        for (a, b, ..) in &self.pairs {
+            let mut travel = 0.0;
+            for leg in path.windows(2) {
+                let Some(t) = self.relative_travel((*a, *b), leg[0], leg[1]) else { return f64::INFINITY };
+                travel += t;
+            }
+            if travel > 0.0 {
+                most = most.max(travel * arc / (self.step + self.box_gap((*a, *b), from)));
+            }
         }
-        if required > allowed {
-            return Err(limit(OUT_OF_TRANSFORMS));
-        }
-        Ok(required)
+        most
+    }
+
+    /// The gap between the exact boxes of bodies `a` and `b` where `frames` has them, b's placed in a's
+    /// frame: no point of either is nearer the other.
+    fn box_gap(&self, (a, b): (usize, usize), frames: &[Mat]) -> f64 {
+        let (Some(fa), Some(fb), Some(ba), Some(bb)) = (frames.get(a), frames.get(b), self.bodies.get(a), self.bodies.get(b)) else { return 0.0 };
+        let Some(into_a) = solidcraft_doc::mat_inverse(fa) else { return 0.0 };
+        box_distance(&ba.exact_box, &placed_box(&bb.exact_box, &mat_mul(&into_a, fb)))
     }
 
     /// The bodies where `s` places them.

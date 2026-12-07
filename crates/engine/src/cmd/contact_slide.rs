@@ -22,6 +22,7 @@ use solidcraft_feature_contact::{Feature, Shape, Touch, TouchKey};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::Vec3;
 
+use super::FrameChecks;
 use super::contact_sweep::{ContactGeometry, Spent};
 use crate::params::bad;
 use crate::schema::joints::{BudgetStop, ContactStop, HeldTouch, SlideReport};
@@ -318,21 +319,22 @@ pub(crate) struct Slid {
 }
 
 /// After a reach stopped on `stop` (where `s` stands): holds the touch and goes on toward `asked`
-/// ([`self`]). `None`, and `s` as it was, when it can't: the reach stands as it stopped.
-pub(crate) fn slide(s: &mut Session, asked: &joints::Reach, stop: &ContactStop) -> Option<Slid> {
+/// ([`self`]). `None`, and `s` as it was, when it can't: the reach stands as it stopped. `frame`: what
+/// is left of the reach's `frame_checks`, which its drives take from.
+pub(crate) fn slide(s: &mut Session, asked: &joints::Reach, stop: &ContactStop, frame: &FrameChecks) -> Option<Slid> {
     // A round that went back to the design placed it with the design's own solve, which also moves
     // the shown moves that follow the parts it moved (#25873): they go back with the design. Where
     // it slides, the rounds' solves compose those moves one after the other, as one solve from where
     // the step stopped to where it ends would.
     let start = (s.doc.clone(), s.pending_moves.clone(), s.exploded.clone(), s.pending_move_records.clone());
-    let slid = slide_from(s, asked, stop);
+    let slid = slide_from(s, asked, stop, frame);
     if slid.is_none() {
         (s.doc, s.pending_moves, s.exploded, s.pending_move_records) = start;
     }
     slid
 }
 
-fn slide_from(s: &mut Session, asked: &joints::Reach, stop: &ContactStop) -> Option<Slid> {
+fn slide_from(s: &mut Session, asked: &joints::Reach, stop: &ContactStop, frame: &FrameChecks) -> Option<Slid> {
     let mut held: Vec<Hold> = Vec::new();
     let mut report =
         SlideReport { held: Vec::new(), stopped_by_feature_end: None, nothing_left_free: None, stopped_by_held_loop: None, followed_curve: None };
@@ -362,7 +364,7 @@ fn slide_from(s: &mut Session, asked: &joints::Reach, stop: &ContactStop) -> Opt
         let (now, done) = loop {
             let mut now = held.clone();
             now.extend(groups.iter().zip(&pick).filter_map(|(g, k)| g.get(*k).cloned()));
-            let done = drive(s, asked, &mut now, &geometry, &frames, band);
+            let done = drive(s, asked, &mut now, &geometry, &frames, band, frame);
             let other = |g: &usize| pick.get(*g).is_some_and(|k| k + 1 < groups[*g].len());
             let nowhere = match &done {
                 Some(Trial::Driven { feature_end: Some((at, off)), .. }) if *at <= AT_START => off.checked_sub(held.len()).filter(other),
@@ -469,8 +471,17 @@ enum Trial {
 }
 
 /// Drives the reach on a copy of `s` with `holds` held as joints (their distances taken where
-/// `frames` of `geometry` has them). `None` when it can't be driven as held.
-fn drive(s: &Session, asked: &joints::Reach, holds: &mut [Hold], geometry: &ContactGeometry, frames: &[Mat], band: f64) -> Option<Trial> {
+/// `frames` of `geometry` has them). `None` when it can't be driven as held. `frame`: what is left of
+/// the reach's `frame_checks`.
+fn drive(
+    s: &Session,
+    asked: &joints::Reach,
+    holds: &mut [Hold],
+    geometry: &ContactGeometry,
+    frames: &[Mat],
+    band: f64,
+    frame: &FrameChecks,
+) -> Option<Trial> {
     let mut t = s.scratch();
     let mut ids = Vec::new();
     for (k, h) in holds.iter_mut().enumerate() {
@@ -514,7 +525,7 @@ fn drive(s: &Session, asked: &joints::Reach, holds: &mut [Hold], geometry: &Cont
         off: Cell::default(),
     };
     // Past a contact check's budget, to the last position checked clear.
-    let (out, _) = match super::drive_holding(&mut t, &want, &BTreeSet::new(), true, Some(&holds)) {
+    let (out, _) = match super::drive_holding(&mut t, &want, &BTreeSet::new(), true, Some(&holds), frame) {
         Ok(done) => done,
         Err(e) => return no(&format!("the drive: {e}")),
     };

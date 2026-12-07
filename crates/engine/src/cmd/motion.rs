@@ -754,15 +754,27 @@ pub(crate) fn drive_with_contact(s: &mut Session, want: &[(u64, Vec<f64>)], give
     drive_with_contact_within(s, want, given, false)
 }
 
+/// What is left of a reach's limit on the positions its contact drives check, all of them together
+/// (`joint.reach`'s `frame_checks`, for a frame of a drag); `None` where it sets none. A drive takes
+/// the positions it checks off it, and where none are left it stops at the last position checked clear,
+/// as where a budget runs out: `stopped_by_budget` {budget: [`FRAME`], fraction}. It goes on past them
+/// until it has a clear position past its start: where the first stretch it checks has bodies passing
+/// into each other, the positions it narrows down to before one comes out clear, or to closing in.
+pub(crate) type FrameChecks = std::cell::Cell<Option<usize>>;
+
+/// The budget a drive stopped by [`FrameChecks`] names.
+pub(crate) const FRAME: &str = "frame";
+
 /// [`drive_with_contact`] stopping at the last placement checked clear where a contact check runs out
-/// of samples or work, as `joint.drive` with `stop_at_budget` does: a reach's step goes as far as the
-/// checks allow, and the next goes on from there.
+/// of samples or work, or `frame` of its checks, as `joint.drive` with `stop_at_budget` does: a
+/// reach's step goes as far as the checks allow, and the next goes on from there.
 pub(crate) fn drive_with_contact_to_budget(
     s: &mut Session,
     want: &[(u64, Vec<f64>)],
     given: &BTreeSet<(u64, usize)>,
+    frame: &FrameChecks,
 ) -> Result<(Value, joints::Solution)> {
-    drive_with_contact_within(s, want, given, true)
+    drive_holding(s, want, given, true, None, frame)
 }
 
 /// [`drive_with_contact`], which with `stop_at_budget` stops at the last placement checked clear
@@ -774,20 +786,22 @@ fn drive_with_contact_within(
     given: &BTreeSet<(u64, usize)>,
     stop_at_budget: bool,
 ) -> Result<(Value, joints::Solution)> {
-    drive_holding(s, want, given, stop_at_budget, None)
+    drive_holding(s, want, given, stop_at_budget, None, &FrameChecks::default())
 }
 
 /// [`drive_with_contact_within`] holding the touches of `holds` (a drag that slides,
 /// [`contact_slide`]): the gaps leave them out, every position checked has them where they were held
 /// and on their features, and where one runs off the end of its feature the drive stops there
 /// (`stopped_by_feature_end` {fraction}). A position where a held touch is not as held is an error
-/// ([`contact_slide::broken`]). Without `holds` it is [`drive_with_contact_within`].
+/// ([`contact_slide::broken`]). Without `holds` it is [`drive_with_contact_within`]. `frame`: the
+/// positions it may still check, as [`drive_with_contact_to_budget`] takes them.
 fn drive_holding(
     s: &mut Session,
     want: &[(u64, Vec<f64>)],
     given: &BTreeSet<(u64, usize)>,
     stop_at_budget: bool,
     holds: Option<&contact_slide::Holds>,
+    frame: &FrameChecks,
 ) -> Result<(Value, joints::Solution)> {
     #[cfg(test)]
     contact_ride::counts::drive();
@@ -901,6 +915,7 @@ fn drive_holding(
         let allowed = contact_ride::counts::checks_allowed(budget);
         #[cfg(not(test))]
         let allowed = budget;
+        let limit = frame.get();
         let finest = 1.0 / required.max(1) as f64;
         let mut spent = contact_sweep::Spent::default();
         // `s` still stands at t = 0, where it was placed before the geometry was made.
@@ -945,6 +960,12 @@ fn drive_holding(
                         set(s, b);
                     }
                     bracket = Some((lo, b, hits, false));
+                    break;
+                }
+                // Past what is left of a frame's checks, the drive stops at the last clear position once it
+                // has one past its start: a frame that moved nothing would do the same again.
+                if limit.is_some_and(|n| checked >= n) && lo > 0.0 {
+                    ran = Some(FRAME);
                     break;
                 }
                 if checked >= allowed {
@@ -1046,6 +1067,7 @@ fn drive_holding(
                 }
                 (lo, at, was) = (hi, frames, values);
             }
+            frame.set(limit.map(|n| n.saturating_sub(checked)));
             if ran.is_some() {
                 // Short of where a held touch ran off its feature, if it did.
                 budget_lo = Some(lo);

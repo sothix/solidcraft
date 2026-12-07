@@ -537,3 +537,49 @@ fn a_slide_past_the_contact_check_budget_goes_as_far_as_it_allows_and_on_from_th
         assert!((hj + 20.0).abs() < 1e-6 && (hh - th_edge(hj, d)).abs() < 1e-5, "{curves}: J {hj}, H {hh}, by hand {}: {last}", th_edge(hj, d));
     }
 }
+
+/// [`a_slide_past_the_contact_check_budget_goes_as_far_as_it_allows_and_on_from_there`] as a drag's
+/// frames do it, with `frame_checks` of 300 and the drive's own budget left as it is: the drive to the
+/// edge and the slide's drives together check no more than that, and a step stops short saying the
+/// frame stopped it; the steps after go on and end where one step does. Riding the curve checks no
+/// positions: one step. Over the limit a step may go only by the drive running when it ran out, until it
+/// has a clear position past its start: its first stretch and the halvings of the even spacing's some
+/// 10000 positions down to one, 15 checks at most.
+#[test]
+fn a_slide_in_frames_of_few_contact_checks_goes_on_frame_by_frame() {
+    use crate::cmd::motion::contact_ride::counts;
+    for curves in [false, true] {
+        let mut s = probe(Extra::None);
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "component.create", json!({"name": "Foil"}));
+        run(&mut s, "solid.box", json!({"length": 20, "width": 0.05, "height": 4, "corner": [-80, 80, 0], "operation": "new", "body_name": "FoilB"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "occurrence.ground", json!({"occurrence": "Foil:1", "grounded": true}));
+        run(&mut s, "contact.create", json!({"occurrences": ["H", "Foil"], "name": "HF"}));
+        counts::curves(curves);
+        counts::take_checked();
+        let (mut hj, mut framed, mut steps, mut most) = (value(&mut s, "HJ"), 0, 0, 0);
+        let last = loop {
+            let r = reach(&mut s, -20.0, json!({"slide": true, "frame_checks": 300}));
+            steps += 1;
+            most = most.max(counts::take_checked());
+            clear(&mut s);
+            let now = value(&mut s, "HJ");
+            if r["reached"] == true {
+                break r;
+            }
+            assert!(r["stopped_by_budget"]["budget"] == "frame" && r["slid"]["held"].is_array(), "{curves} step {steps}: {r}");
+            assert!(r["stopped_by_contact"].is_null() && r["moved"] == true, "{r}");
+            assert!(now < hj, "{curves} step {steps}: J from {hj} to {now}: {r}");
+            assert!(steps < 40, "{curves} step {steps}: {r}");
+            (hj, framed) = (now, framed + 1);
+        };
+        counts::curves(true);
+        println!("curves {curves}: {steps} steps, at most {most} checks in one");
+        assert!(most <= 300 + 15, "{curves}: a step checked {most} positions");
+        assert!(curves == (framed == 0), "{curves}: {framed} steps stopped short");
+        let d = held(&last)[0]["distance"].as_f64().unwrap_or(f64::NAN);
+        let (hj, hh) = (value(&mut s, "HJ"), value(&mut s, "HH"));
+        assert!((hj + 20.0).abs() < 1e-6 && (hh - th_edge(hj, d)).abs() < 1e-5, "{curves}: J {hj}, H {hh}, by hand {}: {last}", th_edge(hj, d));
+    }
+}

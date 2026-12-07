@@ -925,7 +925,28 @@ fn drive_holding(
             let mut checked = 0;
             // The last stretch was cut where a joint turns back: the next is not let grow across it.
             let mut turned_back = false;
+            // The nearest position known to have bodies passing into each other, and the pairs there. Between
+            // `lo` and it the drive checks the position of the even spacing nearest the middle until none is
+            // left between: the bracket closed in on is never wider than the even spacing, and where the
+            // pairs pass in once in it, it is the even spacing's own. Not where the pairs are at rest at `lo`.
+            let mut bad: Option<(f64, Vec<contact_sweep::Overlap>)> = None;
+            let grid = required.max(1) as f64;
+            // Where the bodies stand: the last position checked.
+            let mut stands = 0.0;
             while lo < 1.0 {
+                let between = bad.as_ref().map(|(b, _)| ((lo * grid + 1e-9).floor() + 1.0, (b * grid - 1e-9).ceil() - 1.0));
+                if let Some((first, last)) = between
+                    && first > last
+                    && let Some((b, hits)) = bad.take()
+                {
+                    // Closing in measures the move to the bracket's end from the bodies standing there: after
+                    // a clear position narrowing, they are put back.
+                    if stands != b {
+                        set(s, b);
+                    }
+                    bracket = Some((lo, b, hits, false));
+                    break;
+                }
                 if checked >= allowed {
                     if !stop_at_budget {
                         set(s, 0.0);
@@ -934,46 +955,56 @@ fn drive_holding(
                     ran = Some(if budget < contact_sweep::MAX_SAMPLES { "work" } else { "samples" });
                     break;
                 }
-                let next = lo + ahead.max(finest);
-                let mut hi = if next >= 1.0 - 1e-9 * finest { 1.0 } else { next };
-                // A stretch longer than the even spacing is judged through its middle too, placed first
-                // so that the drive stands at the end checked: the motion between placements half a
-                // stretch apart is taken as smooth, each joint's value going one way and the pairs'
-                // travel given by the two chords. Where a joint turns back, or the pairs move too far,
-                // a shorter stretch, down to the even spacing.
-                let (frames, values, share) = loop {
-                    let halves = hi - lo > finest * (1.0 + 1e-9);
-                    let middle = if halves {
-                        set(s, 0.5 * (lo + hi));
-                        #[cfg(test)]
-                        contact_ride::counts::middle();
-                        Some((cache.frames(s)?, joint_values(s)))
-                    } else {
-                        None
-                    };
+                let mut hi;
+                let (frames, values) = if let (Some((first, last)), Some((b, _))) = (between, bad.as_ref()) {
+                    hi = (0.5 * (lo + b) * grid).round().clamp(first, last) / grid;
                     set(s, hi);
-                    let (frames, values) = (cache.frames(s)?, joint_values(s));
-                    let Some((mf, mv)) = middle else {
-                        let share = stretch(&cache, &[&at, &frames], &[&was, &values]);
+                    #[cfg(test)]
+                    contact_ride::counts::narrowed();
+                    (cache.frames(s)?, joint_values(s))
+                } else {
+                    let next = lo + ahead.max(finest);
+                    hi = if next >= 1.0 - 1e-9 * finest { 1.0 } else { next };
+                    // A stretch longer than the even spacing is judged through its middle too, placed first
+                    // so that the drive stands at the end checked: the motion between placements half a
+                    // stretch apart is taken as smooth, each joint's value going one way and the pairs'
+                    // travel given by the two chords. Where a joint turns back, or the pairs move too far,
+                    // a shorter stretch, down to the even spacing.
+                    let (frames, values, share) = loop {
+                        let halves = hi - lo > finest * (1.0 + 1e-9);
+                        let middle = if halves {
+                            set(s, 0.5 * (lo + hi));
+                            #[cfg(test)]
+                            contact_ride::counts::middle();
+                            Some((cache.frames(s)?, joint_values(s)))
+                        } else {
+                            None
+                        };
+                        set(s, hi);
+                        let (frames, values) = (cache.frames(s)?, joint_values(s));
+                        let Some((mf, mv)) = middle else {
+                            let share = stretch(&cache, &[&at, &frames], &[&was, &values]);
+                            break (frames, values, share);
+                        };
+                        if !one_way(&was, &mv, &values) {
+                            hi = (0.5 * (lo + hi)).max(lo + finest);
+                            turned_back = true;
+                            continue;
+                        }
+                        let share = stretch(&cache, &[&at, &mf, &frames], &[&was, &mv, &values]);
+                        if share > 1.0 {
+                            hi = lo + ((hi - lo) * (0.9 / share).min(0.5)).max(finest);
+                            continue;
+                        }
                         break (frames, values, share);
                     };
-                    if !one_way(&was, &mv, &values) {
-                        hi = (0.5 * (lo + hi)).max(lo + finest);
-                        turned_back = true;
-                        continue;
-                    }
-                    let share = stretch(&cache, &[&at, &mf, &frames], &[&was, &mv, &values]);
-                    if share > 1.0 {
-                        hi = lo + ((hi - lo) * (0.9 / share).min(0.5)).max(finest);
-                        continue;
-                    }
-                    break (frames, values, share);
+                    let grow = if share > 0.0 { (0.9 / share).min(2.0) } else { 2.0 };
+                    ahead = (hi - lo) * if std::mem::take(&mut turned_back) { grow.min(1.0) } else { grow };
+                    (frames, values)
                 };
                 checked += 1;
                 #[cfg(test)]
                 contact_ride::counts::checked();
-                let grow = if share > 0.0 { (0.9 / share).min(2.0) } else { 2.0 };
-                ahead = (hi - lo) * if std::mem::take(&mut turned_back) { grow.min(1.0) } else { grow };
                 if let Some(holds) = holds {
                     match holds.state(&frames) {
                         contact_slide::State::On => {}
@@ -996,11 +1027,19 @@ fn drive_holding(
                         }
                     }
                 }
+                stands = hi;
                 let Some(hits) = overlaps(s, &mut spent, true, &mut ran)? else { break };
                 if !hits.is_empty() {
                     feature_end = None;
-                    bracket = Some((lo, hi, hits));
-                    break;
+                    // Pairs already at rest at `lo`, as on a held contact, are closed in on at once: the positions
+                    // between are not narrowed down, each check of them dearer than closing in from there.
+                    let between = (lo * grid + 1e-9).floor() + 1.0 <= (hi * grid - 1e-9).ceil() - 1.0;
+                    if bad.is_none() && between && cache.at_rest(&at, &hits)? {
+                        bracket = Some((lo, hi, hits, true));
+                        break;
+                    }
+                    bad = Some((hi, hits));
+                    continue;
                 }
                 if feature_end.is_some() {
                     break;
@@ -1012,11 +1051,14 @@ fn drive_holding(
                 budget_lo = Some(lo);
                 feature_end = None;
             }
-            if let Some((lo, hi, hits)) = bracket {
+            if let Some((lo, hi, hits, rest)) = bracket {
                 // Where `s` stands, and the solve that put it there.
                 let mut last = None;
                 let mut place = |s: &mut Session, t: f64| last = Some((t, set(s, t)));
-                match cache.first_contact(s, &mut place, contact_sweep::Bracket { lo, hi, hits }, &mut spent) {
+                // Pairs at rest at `lo` stop there: closing in would measure them again and not advance.
+                let found =
+                    if rest { Ok((lo, hits)) } else { cache.first_contact(s, &mut place, contact_sweep::Bracket { lo, hi, hits }, &mut spent) };
+                match found {
                     // A check closing in ran out: the drive stops at the last clear sample, as when one
                     // of the samples runs out.
                     Err(e) if stop_at_budget && contact_sweep::ran_out(&e).is_some() => {

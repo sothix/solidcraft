@@ -209,6 +209,8 @@ pub(crate) mod counts {
         static CHECKS: Cell<Option<usize>> = const { Cell::new(None) };
         /// Middles of stretches drives placed (and did not check).
         static MIDDLES: Cell<usize> = const { Cell::new(0) };
+        /// Positions drives checked between a clear position and one found passing in.
+        static NARROWED: Cell<usize> = const { Cell::new(0) };
     }
 
     pub(crate) fn checked() {
@@ -218,6 +220,15 @@ pub(crate) mod counts {
     /// Positions drives checked for contact since the last call.
     pub(crate) fn take_checked() -> usize {
         CHECKED.with(|c| c.replace(0))
+    }
+
+    pub(crate) fn narrowed() {
+        NARROWED.with(|c| c.set(c.get() + 1));
+    }
+
+    /// Positions drives checked between a clear position and one found passing in since the last call.
+    pub(crate) fn take_narrowed() -> usize {
+        NARROWED.with(|c| c.replace(0))
     }
 
     pub(crate) fn middle() {

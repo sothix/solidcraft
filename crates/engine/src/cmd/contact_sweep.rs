@@ -1295,6 +1295,21 @@ impl ContactGeometry {
         }
     }
 
+    /// How far from their contact `hits` come to rest when closed in on: the stand-off and the band within
+    /// which closing in stops. Flat parts are measured exactly, so they come to rest just out of the touch
+    /// band, where the next drive finds them clear by their distance alone.
+    fn rest_band(&self, hits: &[Overlap]) -> (f64, f64) {
+        let touch = self.touch_band();
+        if hits.iter().all(Overlap::is_flat) { (1.5 * touch, 0.5 * touch) } else { (0.0, 1e-9 * self.scale()) }
+    }
+
+    /// Whether `hits` are at rest at `frames`, as near their contact as closing in brings them: closing in
+    /// from there does not advance.
+    pub(super) fn at_rest(&self, frames: &[Mat], hits: &[Overlap]) -> Result<bool> {
+        let (stand_off, near) = self.rest_band(hits);
+        Ok(self.gap(frames, hits)? - stand_off <= near)
+    }
+
     /// The last placement from `at` toward `hi` at which `hits` are known clear, next to their contact.
     fn close_in(
         &self,
@@ -1304,10 +1319,7 @@ impl ContactGeometry {
         hits: &[Overlap],
         advances: &mut usize,
     ) -> Result<Arc<Stand>> {
-        // Flat parts are measured exactly, so they come to rest just out of the touch band, where the
-        // next drive finds them clear by their distance alone.
-        let touch = self.touch_band();
-        let (stand_off, near) = if hits.iter().all(Overlap::is_flat) { (1.5 * touch, 0.5 * touch) } else { (0.0, 1e-9 * self.scale()) };
+        let (stand_off, near) = self.rest_band(hits);
         while *advances > 0 {
             *advances -= 1;
             let gap = self.gap(&at.frames, hits)? - stand_off;

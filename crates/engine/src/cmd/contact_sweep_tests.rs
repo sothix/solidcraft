@@ -1356,3 +1356,29 @@ fn a_rocker_turning_back_at_its_dead_point_stops_on_a_foil_it_reaches_only_there
     assert!(value >= hand - 1e-9 && value - hand < 1e-4, "{}° by hand {}°", value.to_degrees(), hand.to_degrees());
     assert!(run(&mut s, "contact.check", json!({}))["collisions"].as_array().unwrap().is_empty());
 }
+
+/// A block slid along x lies flush on a grounded track from 20 mm on (bottom on top, touching, not passing in)
+/// and runs into a step of the track at 50. The drive's first stretch reaches past the step; the positions
+/// between are checked on the even spacing until it is one spacing wide, so the drive stops within one
+/// spacing short of the step, as checking every even position would, not where the block first touches the
+/// track.
+#[test]
+fn a_block_running_flush_along_a_track_stops_at_its_step_not_where_it_first_touches() {
+    use crate::cmd::motion::contact_ride::counts;
+    let mut s = Session::default();
+    part(&mut s, "Track", &[slab(30.0, 100.0, [0.0, 10.0], "new"), slab(60.0, 100.0, [10.0, 15.0], "join")]);
+    part(&mut s, "Block", &[slab(0.0, 10.0, [10.0, 20.0], "new")]);
+    for (name, grounded) in [("Track", true), ("Block", false)] {
+        let id = occurrence(&s, name);
+        run(&mut s, "occurrence.ground", json!({"occurrence": id, "grounded": grounded}));
+    }
+    jointed(&mut s, "slider", [1.0, 0.0, 0.0], "Track", "Block");
+    counts::take_narrowed();
+    let (_, even, r) = checks_of(&mut s, "Joint", 70.0);
+    assert!(r["stopped_by_contact"].is_object(), "{r}");
+    let value = s.doc.assembly.joints.iter().find(|j| j.name == "Joint").unwrap().values[0];
+    let spacing = 70.0 / even as f64;
+    assert!(value <= 50.0 + 1e-9 && value >= 50.0 - spacing - 1e-9, "stopped at {value}, the step is at 50, the spacing {spacing}");
+    assert!(counts::take_narrowed() > 0);
+    assert!(run(&mut s, "contact.check", json!({}))["collisions"].as_array().unwrap().is_empty());
+}

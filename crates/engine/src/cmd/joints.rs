@@ -523,7 +523,7 @@ fn apply_solution(s: &mut Session, sol: &joints::Solution, adjust_base: bool) {
 
 /// [`apply_solution`] (without moving bases) to a design the session alone holds, in place: the
 /// design is not copied first. One another holds too is copied, as `apply_solution` copies it.
-fn apply_solution_in_place(s: &mut Session, sol: &joints::Solution) {
+pub(super) fn apply_solution_in_place(s: &mut Session, sol: &joints::Solution) {
     if sol.world.is_empty() && sol.placed.is_empty() {
         return;
     }
@@ -4707,6 +4707,9 @@ mod relations_tests;
 #[cfg(test)]
 #[path = "contact_slide_tests.rs"]
 mod slide_tests;
+#[cfg(test)]
+#[path = "contact_curves_tests.rs"]
+mod curves_tests;
 /// Capture Position: every moving joint keeps its current values (as the solver places them) as
 /// its captured position. Returns how many joints were captured.
 pub(in crate::cmd) fn capture_values(s: &mut Session) -> usize {

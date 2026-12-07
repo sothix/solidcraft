@@ -12,19 +12,19 @@ use solidcraft_kernel::api::record::Vec3;
 use super::tests::{place, run};
 use crate::Session;
 
-const G: f64 = 0.001;
-const RS: f64 = 5.0;
-const RC: f64 = 4.0;
+pub(super) const G: f64 = 0.001;
+pub(super) const RS: f64 = 5.0;
+pub(super) const RC: f64 = 4.0;
 /// J's hinge, H's hinge, the sleeve's and the catch's centres at the build, and H's edge (x).
-const A: (f64, f64) = (40.0, -40.0);
-const B: (f64, f64) = (49.001, 30.0);
-const S0: (f64, f64) = (40.0, 0.0);
-const K0: (f64, f64) = (49.001, -6.0);
-const FACE_X: f64 = 45.001;
+pub(super) const A: (f64, f64) = (40.0, -40.0);
+pub(super) const B: (f64, f64) = (49.001, 30.0);
+pub(super) const S0: (f64, f64) = (40.0, 0.0);
+pub(super) const K0: (f64, f64) = (49.001, -6.0);
+pub(super) const FACE_X: f64 = 45.001;
 
 /// What the probe has besides J and H.
 #[derive(Clone, Copy, PartialEq)]
-enum Extra {
+pub(super) enum Extra {
     None,
     /// A grounded pin r 2 just right of H's right edge (a contact set of its own with H).
     Stop,
@@ -39,11 +39,11 @@ enum Extra {
 }
 
 /// The centre of Cup's pocket, in H's (and Cup's) build frame, and the pocket's and the pin's radii.
-const POCKET: (f64, f64) = (39.001, 0.0);
-const RP: f64 = 3.0;
-const RPIN: f64 = 2.0;
+pub(super) const POCKET: (f64, f64) = (39.001, 0.0);
+pub(super) const RP: f64 = 3.0;
+pub(super) const RPIN: f64 = 2.0;
 
-fn probe(extra: Extra) -> Session {
+pub(super) fn probe(extra: Extra) -> Session {
     let mut s = Session::default();
     let r = |s: &mut Session, cmd: &str, p: Value| {
         run(s, cmd, p);
@@ -121,19 +121,19 @@ fn probe(extra: Extra) -> Session {
     s
 }
 
-fn rot((x, y): (f64, f64), (ox, oy): (f64, f64), deg: f64) -> (f64, f64) {
+pub(super) fn rot((x, y): (f64, f64), (ox, oy): (f64, f64), deg: f64) -> (f64, f64) {
     let (sn, c) = deg.to_radians().det_sin_cos();
     let (dx, dy) = (x - ox, y - oy);
     (ox + dx * c - dy * sn, oy + dx * sn + dy * c)
 }
 
-fn sleeve(tj: f64) -> (f64, f64) {
+pub(super) fn sleeve(tj: f64) -> (f64, f64) {
     rot(S0, A, tj)
 }
 
 /// The sleeve centre's distance from H's edge plane (positive on the sleeve's side), J at `tj`° and
 /// H at `th`°.
-fn face_dist(tj: f64, th: f64) -> f64 {
+pub(super) fn face_dist(tj: f64, th: f64) -> f64 {
     let n = (-th.to_radians().det_cos(), -th.to_radians().det_sin());
     let (c, p) = (sleeve(tj), rot((FACE_X, 0.0), B, th));
     (c.0 - p.0) * n.0 + (c.1 - p.1) * n.1
@@ -144,7 +144,7 @@ fn contact_along(tj: f64, th: f64) -> f64 {
     rot(sleeve(tj), B, -th).1
 }
 
-fn bisect(f: impl Fn(f64) -> f64, mut lo: f64, mut hi: f64) -> f64 {
+pub(super) fn bisect(f: impl Fn(f64) -> f64, mut lo: f64, mut hi: f64) -> f64 {
     let low = f(lo) > 0.0;
     for _ in 0..200 {
         let mid = 0.5 * (lo + hi);
@@ -158,18 +158,18 @@ fn bisect(f: impl Fn(f64) -> f64, mut lo: f64, mut hi: f64) -> f64 {
 }
 
 /// H's angle keeping the sleeve centre `d` off its edge plane, J at `tj`.
-fn th_edge(tj: f64, d: f64) -> f64 {
+pub(super) fn th_edge(tj: f64, d: f64) -> f64 {
     bisect(|th| face_dist(tj, th) - d, -60.0, 60.0)
 }
 
 /// H's angle with the catch `d` from the sleeve, J at `tj`, on the branch nearest `near`.
-fn th_catch(tj: f64, d: f64, near: f64) -> f64 {
+pub(super) fn th_catch(tj: f64, d: f64, near: f64) -> f64 {
     th_round(tj, K0, d, near)
 }
 
 /// H's angle with its point `k` (build frame) `d` from the sleeve centre, J at `tj`, on the branch
 /// nearest `near`.
-fn th_round(tj: f64, k: (f64, f64), d: f64, near: f64) -> f64 {
+pub(super) fn th_round(tj: f64, k: (f64, f64), d: f64, near: f64) -> f64 {
     let f = |th: f64| {
         let (a, b) = (sleeve(tj), rot(k, B, th));
         (a.0 - b.0).det_hypot(a.1 - b.1) - d
@@ -188,7 +188,7 @@ fn th_round(tj: f64, k: (f64, f64), d: f64, near: f64) -> f64 {
 }
 
 /// A joint's value in degrees, as joint.list gives it.
-fn value(s: &mut Session, joint: &str) -> f64 {
+pub(super) fn value(s: &mut Session, joint: &str) -> f64 {
     let l = run(s, "joint.list", json!({"quiet": true}));
     l["joints"]
         .as_array()
@@ -208,7 +208,7 @@ fn reach(s: &mut Session, tj: f64, extra: Value) -> Value {
 }
 
 /// Nothing of any contact set passes into anything, by the full check.
-fn clear(s: &mut Session) {
+pub(super) fn clear(s: &mut Session) {
     let c = run(s, "contact.check", json!({}));
     assert_eq!(c["collisions"].as_array().map(Vec::len), Some(0), "{c}");
 }

@@ -1589,6 +1589,10 @@ pub struct Session {
     /// Bodies' contact meshes (shared with scratch copies): a joint driven again meshes no body
     /// that did not change.
     contact_meshes: std::sync::Arc<std::sync::Mutex<cmd::motion::contact_sweep::ContactMeshes>>,
+    /// Contact curves and stops built for drags (shared with scratch copies; never saved, never
+    /// undone): thrown away when the design changes in anything but joint values and limits.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) contact_curves: std::sync::Arc<std::sync::Mutex<cmd::motion::contact_curves::ContactCurves>>,
     /// Monotonic counter bumped whenever `self.doc` is mutated or replaced (#24011).
     doc_generation: u64,
     /// Features copied with `timeline.copy` (pasted by `timeline.paste`).
@@ -2522,6 +2526,7 @@ impl Session {
             body_renames: Vec::new(),
             body_name_change: None,
             contact_meshes: Default::default(),
+            contact_curves: Default::default(),
             doc_generation: 0,
             clipboard: Vec::new(),
             sketch_clipboard: None,
@@ -6054,6 +6059,7 @@ impl Session {
             body_renames: self.body_renames.clone(),
             body_name_change: self.body_name_change.clone(),
             contact_meshes: self.contact_meshes.clone(),
+            contact_curves: self.contact_curves.clone(),
             doc_generation: self.doc_generation,
             clipboard: self.clipboard.clone(),
             sketch_clipboard: self.sketch_clipboard.clone(),
@@ -6295,6 +6301,7 @@ impl Session {
             body_renames: Vec::new(),
             body_name_change: None,
             contact_meshes: Default::default(),
+            contact_curves: Default::default(),
             doc_generation: self.doc_generation,
             clipboard: Vec::new(),
             sketch_clipboard: None,

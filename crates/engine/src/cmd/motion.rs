@@ -42,6 +42,9 @@ pub(crate) use analysis::part_place;
 mod animation;
 #[path = "motion_trace.rs"]
 pub(crate) mod associative;
+#[path = "contact_curves.rs"]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) mod contact_curves;
 #[path = "contact_slide.rs"]
 pub(crate) mod contact_slide;
 #[path = "contact_sweep.rs"]

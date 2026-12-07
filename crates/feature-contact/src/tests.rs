@@ -939,6 +939,55 @@ fn touches_agree_with_the_gap() {
     eprintln!("{asked} placements, {several} with more than one touch");
 }
 
+/// The line, circle or corner each piece of a touch lies on gives the touch's gap, all round a notched
+/// part with a hole; and it runs on past the piece's end: a disc moved along under a bar's edge and
+/// past its end is as far from the edge's line as it was below the edge.
+#[test]
+fn a_touch_s_carriers_give_its_gap_and_run_on_past_its_ends() {
+    let v = Vec2::new;
+    let notched = Loop2::polygon(&[v(0.0, 0.0), v(10.0, 0.0), v(10.0, 4.0), v(6.0, 4.0), v(6.0, 1.0), v(4.0, 1.0), v(4.0, 4.0), v(0.0, 4.0)]);
+    let part = plate(notched, vec![Loop2::circle(v(2.0, 2.0), 0.8)], 0.0, 1.0);
+    let others = [round(0.0, 0.0, 0.5, 0.0, 1.0), plate(rect(-0.7, -0.3, 1.4, 0.6), Vec::new(), 0.0, 1.0)];
+    let mut numbers = Numbers(0x9E37_79B9_7F4A_7C15);
+    let (mut checked, mut lines) = (0, 0);
+    for _ in 0..400 {
+        let other = &others[usize::from(numbers.next() < 0.5)];
+        let at = turned(Vec3::new(14.0 * numbers.next() - 2.0, 8.0 * numbers.next() - 2.0, 0.0), 0.0, TAU * numbers.next());
+        let (oa, ob) = (outlines(&part), outlines(other));
+        let Some(pair) = FlatPair::new(&oa, &IDENTITY, &ob, &at) else { continue };
+        if !pair.overlap(TOUCH).expect("decided").is_empty() {
+            continue;
+        }
+        let (_, t) = touches_of(&part, &IDENTITY, other, &at);
+        for touch in &t {
+            match pair.carrier_gap(&touch.key) {
+                Some(g) => {
+                    assert!((g - touch.gap).abs() < 1e-9, "{g} {touch:?}");
+                    checked += 1;
+                }
+                None => {
+                    let straight = |s: &Shape| matches!(s, Shape::Edge { .. } | Shape::Arc { convex: false, .. });
+                    assert!(straight(&touch.a.shape) && straight(&touch.b.shape), "{touch:?}");
+                    lines += 1;
+                }
+            }
+        }
+    }
+    assert!(checked > 100, "{checked} {lines}");
+    let bar = plate(rect(0.0, 0.0, 10.0, 4.0), Vec::new(), 0.0, 1.0);
+    let disc = round(0.0, 0.0, 2.0, 0.0, 1.0);
+    let (_, t) = touches_of(&bar, &IDENTITY, &disc, &shift(4.3, -2.0 - G, 0.0));
+    let (oa, ob) = (outlines(&bar), outlines(&disc));
+    for x in [4.3, 9.0, 12.0, 15.0] {
+        let pair = FlatPair::new(&oa, &IDENTITY, &ob, &shift(x, -2.0 - G, 0.0)).expect("flat");
+        let carried = pair.carrier_gap(&t[0].key).expect("an edge and a round");
+        assert!((carried - G).abs() < 1e-9, "{x}: {carried}");
+        if x > 10.0 {
+            assert!(pair.gap(&MetLayers::default()) > G + 0.1, "past the end the nearest is the corner");
+        }
+    }
+}
+
 /// A disc whose outline is two arcs, touched where they join: one touch, the whole circle.
 #[test]
 fn touches_take_the_arcs_of_one_circle_as_one() {

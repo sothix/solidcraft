@@ -797,6 +797,45 @@ impl ContactGeometry {
         Some((pair.gap(&none), pair.touches(&none)))
     }
 
+    /// The gap between two flat bodies where `frames` has them ([`FlatPair::gap`] of all their
+    /// layers: 0 where they touch or pass into each other); `None` when they are not flat parts along
+    /// one direction there.
+    pub(super) fn flat_gap(&self, bodies: (usize, usize), frames: &[Mat]) -> Option<f64> {
+        Some(self.flat_pair(bodies, frames)?.gap(&MetLayers::default()))
+    }
+
+    /// [`FlatPair::carrier_gap`] of the touch `key` between two flat bodies where `frames` has them.
+    pub(super) fn carrier_gap(&self, bodies: (usize, usize), frames: &[Mat], key: &TouchKey) -> Option<f64> {
+        self.flat_pair(bodies, frames)?.carrier_gap(key)
+    }
+
+    /// The furthest a corner of the exact box of body `b` moves in the frame of body `a` from where
+    /// `from` has the two to where `to` has them: as far as any point of `b` moves against `a`, for
+    /// the two moved rigidly.
+    pub(super) fn relative_travel(&self, (a, b): (usize, usize), from: &[Mat], to: &[Mat]) -> Option<f64> {
+        let into_a = |f: &[Mat]| Some(mat_mul(&solidcraft_doc::mat_inverse(f.get(a)?)?, f.get(b)?));
+        let (r0, r1) = (into_a(from)?, into_a(to)?);
+        let local = &self.bodies.get(b)?.exact_box;
+        let mut most = 0.0_f64;
+        for c in 0..8 {
+            let pick = |bit: usize, lo: f64, hi: f64| if c & bit == 0 { lo } else { hi };
+            let corner = Vec3::new(pick(1, local.min.x, local.max.x), pick(2, local.min.y, local.max.y), pick(4, local.min.z, local.max.z));
+            most = most.max(apply_point(&r0, corner).dist(apply_point(&r1, corner)));
+        }
+        Some(most)
+    }
+
+    /// The diagonal of body `i`'s exact box: no two of its points are further apart.
+    pub(super) fn body_size(&self, i: usize) -> Option<f64> {
+        let b = &self.bodies.get(i)?.exact_box;
+        Some(b.min.dist(b.max))
+    }
+
+    /// The step a sweep takes: a quarter of the thinnest body.
+    pub(super) fn sweep_step(&self) -> f64 {
+        self.step
+    }
+
     /// The occurrence path body `i` is placed through, and the nth of the bodies on that path it
     /// is: what names it in another geometry of the same design.
     pub(super) fn body_name(&self, i: usize) -> Option<(Vec<u64>, usize)> {

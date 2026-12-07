@@ -153,6 +153,24 @@ impl FlatPair<'_> {
         touches
     }
 
+    /// How far apart the line, circle or point that each piece of `key` lies on are (mm), for pieces
+    /// of two layers level with each other (their thicknesses overlap). Where the two pieces are the
+    /// nearest ([`FlatPair::touches`]) it is their gap; it runs on smoothly where another pair of
+    /// pieces comes nearer, and past the pieces' ends, so that its rate of change at a place where the
+    /// nearest pieces change is that of one pair alone. `None` for a key of other outlines, of caps,
+    /// of layers one above the other, of two straight pieces, or of a straight piece and a hole's wall.
+    pub fn carrier_gap(&self, key: &TouchKey) -> Option<f64> {
+        if key.along != self.along {
+            return None;
+        }
+        let (i, j) = key.layers;
+        let (a, b) = (self.a.get(i)?, self.b.get(j)?);
+        if thickness(a, b) < 0.0 {
+            return None;
+        }
+        between(carrier(a, key.a)?, carrier(b, key.b)?)
+    }
+
     /// [`FlatPair::gap`] with the touches `held` left out: for the layers of one, how near any
     /// other place of their outlines comes. The places of the outlines within `around` (mm) of where
     /// a held touch's pieces are nearest, on both parts at once, are left out; the rest of those
@@ -339,6 +357,49 @@ fn seams(layer: &Layer) -> Vec<(Vec2, Vec2)> {
             (next != i && segs.contains(&next)).then(|| (arc.end(), *center))
         })
         .collect()
+}
+
+/// What a piece of an outline lies on, in the plane its layer is given in.
+#[derive(Clone, Copy)]
+enum Carrier {
+    /// A straight piece's line: through `a`, along the unit `d`.
+    Line { a: Vec2, d: Vec2 },
+    /// A round piece's circle; `convex` as [`Shape::Arc`] has it.
+    Circle { center: Vec2, radius: f64, convex: bool },
+    /// A corner.
+    Point(Vec2),
+}
+
+fn carrier(layer: &Layer, piece: Piece) -> Option<Carrier> {
+    match piece {
+        Piece::Along(i) => match run(layer, i).1 {
+            Shape::Edge { a, b } => Some(Carrier::Line { a, d: (b - a).normalized()? }),
+            Shape::Arc { center, radius, convex, .. } => Some(Carrier::Circle { center, radius, convex }),
+            _ => None,
+        },
+        Piece::Corner(k) => Some(Carrier::Point(layer.segs.get(k)?.0.start())),
+        Piece::Cap => None,
+    }
+}
+
+/// The distance between two carriers, as two pieces on them touching from outside each other have
+/// it (a round in a hole: from inside the hole's wall).
+fn between(x: Carrier, y: Carrier) -> Option<f64> {
+    use Carrier::{Circle, Line, Point};
+    let from_line = |p: Vec2, a: Vec2, d: Vec2| d.cross(p - a).abs();
+    let from_circle = |p: Vec2, center: Vec2, radius: f64, convex: bool| if convex { p.dist(center) - radius } else { radius - p.dist(center) };
+    match (x, y) {
+        (Point(p), Point(q)) => Some(p.dist(q)),
+        (Point(p), Line { a, d }) | (Line { a, d }, Point(p)) => Some(from_line(p, a, d)),
+        (Point(p), Circle { center, radius, convex }) | (Circle { center, radius, convex }, Point(p)) => Some(from_circle(p, center, radius, convex)),
+        (Line { a, d }, Circle { center, radius, convex: true }) | (Circle { center, radius, convex: true }, Line { a, d }) => {
+            Some(from_line(center, a, d) - radius)
+        }
+        (Circle { center: c0, radius: r0, convex: true }, Circle { center: c1, radius: r1, convex: true }) => Some(c0.dist(c1) - r0 - r1),
+        (Circle { center: c0, radius: r0, convex: true }, Circle { center: c1, radius: r1, convex: false })
+        | (Circle { center: c1, radius: r1, convex: false }, Circle { center: c0, radius: r0, convex: true }) => Some(r1 - c0.dist(c1) - r0),
+        _ => None,
+    }
 }
 
 /// Segment `i` of `layer` as a piece: an arc with the arcs of its circle that run on from it.

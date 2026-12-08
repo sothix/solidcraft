@@ -272,7 +272,8 @@ fn a_second_touch_of_a_pair_one_value_moves_stops_a_ride_where_it_stops_a_slide(
     let (mut on, ons, offs) = both(|| probe(Extra::Stop), &[-4.0, -20.0], &[[SECOND_DEG; 2]; 2], false);
     assert!(ons.iter().all(followed), "{ons:?}");
     let names = |r: &Value| {
-        let mut n: Vec<String> = r["slid"]["nothing_left_free"].as_array().map(|n| n.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
+        let mut n: Vec<String> =
+            r["slid"]["nothing_left_free"].as_array().map(|n| n.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
         n.sort();
         n
     };
@@ -354,8 +355,14 @@ fn carried() -> Session {
     r("solid.box", json!({"length": 8, "width": 30, "height": 2, "corner": [36, -70, -5], "operation": "new", "body_name": "KB"}));
     r("component.activate", json!({"component": 0}));
     r("joint.delete", json!({"joint": "HJ"}));
-    r("joint.as_built", json!({"type": "revolute", "a": "Base", "b": "K", "at": {"occurrence": "Base", "point": [40, -66, 0], "z": [0, 0, 1]}, "name": "HK"}));
-    r("joint.as_built", json!({"type": "revolute", "a": "K", "b": "J", "at": {"occurrence": "K", "point": [A.0, A.1, 0], "z": [0, 0, 1]}, "name": "HJ"}));
+    r(
+        "joint.as_built",
+        json!({"type": "revolute", "a": "Base", "b": "K", "at": {"occurrence": "Base", "point": [40, -66, 0], "z": [0, 0, 1]}, "name": "HK"}),
+    );
+    r(
+        "joint.as_built",
+        json!({"type": "revolute", "a": "K", "b": "J", "at": {"occurrence": "K", "point": [A.0, A.1, 0], "z": [0, 0, 1]}, "name": "HJ"}),
+    );
     s
 }
 

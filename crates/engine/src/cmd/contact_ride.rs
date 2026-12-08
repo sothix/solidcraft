@@ -580,7 +580,14 @@ fn knot_sides(curve: &Curve, h: i64) -> Vec<(Where, Dir)> {
 /// wanted move `want - at` to the clear side of all of them leaves; else on along the first it presses
 /// into along which the reach goes on away from the knot (`goes`, of the place and the way away);
 /// else stuck.
-fn decide(curve: &Curve, sides: &[(Where, Dir)], want: [f64; 2], at: [f64; 2], band: f64, mut goes: impl FnMut(Where, Dir) -> Option<bool>) -> Option<AtKnot> {
+fn decide(
+    curve: &Curve,
+    sides: &[(Where, Dir)],
+    want: [f64; 2],
+    at: [f64; 2],
+    band: f64,
+    mut goes: impl FnMut(Where, Dir) -> Option<bool>,
+) -> Option<AtKnot> {
     let mut pressed = false;
     for &(w, d) in sides {
         let side = curve.clear_side(w)?;
@@ -637,7 +644,8 @@ fn step(
         return no("other free values move the point too");
     }
     // The other values the reach moves: the plain reach's, all the way where both move the point.
-    let start: Vec<(u64, Vec<f64>)> = plain.values.keys().filter_map(|id| Some((*id, s.doc.assembly.joints.iter().find(|j| j.id == *id)?.values.clone()))).collect();
+    let start: Vec<(u64, Vec<f64>)> =
+        plain.values.keys().filter_map(|id| Some((*id, s.doc.assembly.joints.iter().find(|j| j.id == *id)?.values.clone()))).collect();
     let extra: Vec<(u64, Vec<f64>)> = plain.values.iter().map(|(id, q)| (*id, q.clone())).collect();
     if both {
         rig.set_extra(extra.clone());
@@ -785,7 +793,8 @@ fn step(
         // The way there, against the other pairs.
         rig.set_extra(extra_at(&start, &extra, fraction(v0[leader], next[leader], target0)));
         let along = |t: f64| curve.advance(w, fix(leader, t - shift[leader]), &[None, None]).map(|a| [a.at[0] + shift[0], a.at[1] + shift[1]]);
-        let (way, frames) = match check_way(&mut rig, curve, &mut rd, &along, Some(leader), None, (at[leader], at), (next[leader], next), &frames_at) {
+        let (way, frames) = match check_way(&mut rig, curve, &mut rd, &along, Some(leader), None, (at[leader], at), (next[leader], next), &frames_at)
+        {
             Some(x) => x,
             None => return no("the way can't be proved clear of the other pairs"),
         };
@@ -1326,7 +1335,15 @@ fn second_touch(
 
 /// The step's end to the design: the rig's values; the design's own solve must place every part where
 /// the rig has them, and nothing may pass into anything there. `None`, and the design as it was, else.
-fn commit(s: &mut Session, rig: &mut Rig, rd: &Riding, curve: &Curve, ending: Ending, pieces: &[(u32, Option<Vec<Mat>>)], fraction: f64) -> Option<Rode> {
+fn commit(
+    s: &mut Session,
+    rig: &mut Rig,
+    rd: &Riding,
+    curve: &Curve,
+    ending: Ending,
+    pieces: &[(u32, Option<Vec<Mat>>)],
+    fraction: f64,
+) -> Option<Rode> {
     let was = (s.doc.clone(), s.pending_moves.clone(), s.exploded.clone(), s.pending_move_records.clone());
     let back = |s: &mut Session| (s.doc, s.pending_moves, s.exploded, s.pending_move_records) = was.clone();
     let t = rig.session();

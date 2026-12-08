@@ -4763,6 +4763,9 @@ mod apply_tests;
 #[path = "joints_as_built_tests.rs"]
 mod as_built_tests;
 #[cfg(test)]
+#[path = "contact_curves_tests.rs"]
+mod curves_tests;
+#[cfg(test)]
 #[path = "joint_edge_tests.rs"]
 mod edge_tests;
 #[cfg(test)]
@@ -4787,14 +4790,11 @@ mod reach_tests;
 #[path = "joints_relations_tests.rs"]
 mod relations_tests;
 #[cfg(test)]
-#[path = "contact_slide_tests.rs"]
-mod slide_tests;
-#[cfg(test)]
-#[path = "contact_curves_tests.rs"]
-mod curves_tests;
-#[cfg(test)]
 #[path = "contact_ride_tests.rs"]
 mod ride_tests;
+#[cfg(test)]
+#[path = "contact_slide_tests.rs"]
+mod slide_tests;
 /// Capture Position: every moving joint keeps its current values (as the solver places them) as
 /// its captured position. Returns how many joints were captured.
 pub(in crate::cmd) fn capture_values(s: &mut Session) -> usize {

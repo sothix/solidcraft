@@ -10,7 +10,8 @@ use super::slide_tests::{A, B, Extra, FACE_X, K0, POCKET, RC, RP, RPIN, RS, S0, 
 use super::tests::run;
 use crate::Session;
 use crate::cmd::motion::contact_curves::{
-    Clip, ContactCurves, Coord, Curve, Dir, End, Fix, Ground, Kind, NoSettle, Node, Pair, Slope, Stops, Uncovered, Where, fingerprint, limits_of, motions,
+    Clip, ContactCurves, Coord, Curve, Dir, End, Fix, Ground, Kind, NoSettle, Node, Pair, Slope, Stops, Uncovered, Where, fingerprint, limits_of,
+    motions,
 };
 use crate::schema::joints::ContactStop;
 use solidcraft_feature_contact::Shape;
@@ -212,7 +213,11 @@ fn a_round_running_into_a_straight_edge_is_a_knot_naming_both_pieces() {
     for dir in [Dir::Forward, Dir::Back] {
         for _ in 0..40 {
             let e = c.extend(&s, dir, 20).unwrap_or_else(|e| panic!("{e:?}"));
-            let seam = |w: &[Node]| w[0].knot && [what(&c, &w[0]), what(&c, &w[1])].contains(&"sleeve-edge") && [what(&c, &w[0]), what(&c, &w[1])].contains(&"sleeve-catch");
+            let seam = |w: &[Node]| {
+                w[0].knot
+                    && [what(&c, &w[0]), what(&c, &w[1])].contains(&"sleeve-edge")
+                    && [what(&c, &w[0]), what(&c, &w[1])].contains(&"sleeve-catch")
+            };
             if e.added == 0 || nodes(&c).windows(2).any(seam) {
                 break;
             }
@@ -221,7 +226,9 @@ fn a_round_running_into_a_straight_edge_is_a_knot_naming_both_pieces() {
     let all = nodes(&c);
     let seam = all
         .windows(2)
-        .find(|w| w[0].knot && [what(&c, &w[0]), what(&c, &w[1])].contains(&"sleeve-edge") && [what(&c, &w[0]), what(&c, &w[1])].contains(&"sleeve-catch"))
+        .find(|w| {
+            w[0].knot && [what(&c, &w[0]), what(&c, &w[1])].contains(&"sleeve-edge") && [what(&c, &w[0]), what(&c, &w[1])].contains(&"sleeve-catch")
+        })
         .unwrap_or_else(|| panic!("no knot between the edge and the catch: {:?}", all.iter().map(|n| what(&c, n)).collect::<Vec<_>>()));
     let (x, y) = (seam[0], seam[1]);
     assert_ne!(x.piece, y.piece);

@@ -171,7 +171,13 @@ impl<'a> Rig<'a> {
 
     /// [`Rig::new`] with the contact geometry of the whole design made already (`all`, of `s` as it
     /// stands): its pairs of the two are taken from a copy, not laid out again.
-    pub(super) fn new_in(ground: &'a Ground, s: &Session, pair: &Pair, coords: &[Coord], all: Option<&ContactGeometry>) -> Result<Rig<'a>, Uncovered> {
+    pub(super) fn new_in(
+        ground: &'a Ground,
+        s: &Session,
+        pair: &Pair,
+        coords: &[Coord],
+        all: Option<&ContactGeometry>,
+    ) -> Result<Rig<'a>, Uncovered> {
         let mut geo = match all {
             Some(all) => all.clone(),
             None => ContactGeometry::new(s).map_err(|_| Uncovered::NotAPair)?,
@@ -518,7 +524,16 @@ fn hermite(sc: &Scaled, a: &Node, b: &Node, u: f64) -> ([f64; 2], [f64; 2]) {
 
 /// Where the gap is the target on the line from `from` along the unit `dir` (scaled), the gap rising
 /// at about `slope` along it, within `reach`.
-fn root_on_line(rig: &mut Rig, sc: &Scaled, from: [f64; 2], dir: [f64; 2], slope: f64, reach: f64, tol: f64, budget: usize) -> Option<([f64; 2], f64)> {
+fn root_on_line(
+    rig: &mut Rig,
+    sc: &Scaled,
+    from: [f64; 2],
+    dir: [f64; 2],
+    slope: f64,
+    reach: f64,
+    tol: f64,
+    budget: usize,
+) -> Option<([f64; 2], f64)> {
     let mut eval = |s: f64| match rig.gap_at(&sc.raw(add(from, mul(dir, s))))? {
         At::Clear(g) => Some(Some(g - sc.target)),
         At::Blocked => Some(None),
@@ -788,7 +803,14 @@ impl Curve {
     }
 
     /// [`Curve::start`] with the design's contact geometry made already ([`Rig::new_in`]).
-    pub(super) fn start_in(s: &Session, pair: &Pair, coords: [Coord; 2], scale: [f64; 2], at: [f64; 2], all: Option<&ContactGeometry>) -> Result<Curve, Uncovered> {
+    pub(super) fn start_in(
+        s: &Session,
+        pair: &Pair,
+        coords: [Coord; 2],
+        scale: [f64; 2],
+        at: [f64; 2],
+        all: Option<&ContactGeometry>,
+    ) -> Result<Curve, Uncovered> {
         let ground = Ground::of(s);
         let mut rig = Rig::new_in(&ground, s, pair, &coords, all)?;
         let sc = Scaled { scale, target: rig.target };
@@ -1325,7 +1347,15 @@ impl Curve {
             let chord = norm(sub(sc.scaled(b.at), sc.scaled(a.at)));
             let room = chord * if forward { 1.0 - u0 } else { u0 };
             let last = left <= room;
-            let ue = if last && chord > 0.0 { (u0 + sign * left / chord).clamp(0.0, 1.0) } else if last { u0 } else if forward { 1.0 } else { 0.0 };
+            let ue = if last && chord > 0.0 {
+                (u0 + sign * left / chord).clamp(0.0, 1.0)
+            } else if last {
+                u0
+            } else if forward {
+                1.0
+            } else {
+                0.0
+            };
             const PARTS: usize = 16;
             let mut prev = u0;
             for k in 1..=PARTS {
@@ -1709,7 +1739,8 @@ impl Stops {
         let range = if angle {
             (v0 - PI, v0 + PI)
         } else {
-            let size: f64 = rig.bodies.iter().map(|(a, b)| rig.geo.body_size(*a).unwrap_or(0.0) + rig.geo.body_size(*b).unwrap_or(0.0)).fold(0.0, f64::max);
+            let size: f64 =
+                rig.bodies.iter().map(|(a, b)| rig.geo.body_size(*a).unwrap_or(0.0) + rig.geo.body_size(*b).unwrap_or(0.0)).fold(0.0, f64::max);
             let r = 1.01 * (size + g0) / scale.max(1e-12);
             (v0 - r, v0 + r)
         };
@@ -1977,12 +2008,11 @@ impl ContactCurves {
                 None => Kind::Stops(Stops::build(s, &pair, *c, *scale)?),
             },
             [(p, sp), (q, sq)] => {
-                let value = |&(id, i): &Coord| s.doc.assembly.joints.iter().find(|j| j.id == id).and_then(|j| j.values.get(i).copied()).unwrap_or(0.0);
+                let value =
+                    |&(id, i): &Coord| s.doc.assembly.joints.iter().find(|j| j.id == id).and_then(|j| j.values.get(i).copied()).unwrap_or(0.0);
                 let curve = Curve::start_in(s, &pair, [*p, *q], [*sp, *sq], [value(p), value(q)], all)?;
                 let seed = curve.nodes.front().map_or([f64::NAN; 2], |n| n.at);
-                let on = self.entries.iter().position(|e| {
-                    same(e) && matches!(&e.kind, Kind::Curve(c) if c.near(seed) <= ON_CURVE)
-                });
+                let on = self.entries.iter().position(|e| same(e) && matches!(&e.kind, Kind::Curve(c) if c.near(seed) <= ON_CURVE));
                 match on {
                     Some(i) => return self.touched(i),
                     None => Kind::Curve(Box::new(curve)),

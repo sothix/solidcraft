@@ -4775,6 +4775,9 @@ mod exprs_tests;
 #[path = "joints_face_tests.rs"]
 pub(crate) mod face_tests;
 #[cfg(test)]
+#[path = "contact_flat_tests.rs"]
+mod flat_tests;
+#[cfg(test)]
 #[path = "joint_frames_tests.rs"]
 mod frames_tests;
 #[cfg(test)]

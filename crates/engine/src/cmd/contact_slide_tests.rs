@@ -475,22 +475,23 @@ fn a_slide_stops_where_nothing_is_left_free() {
 }
 
 #[test]
-fn a_second_touch_of_the_parts_held_stops_the_slide() {
+fn a_second_touch_of_the_parts_held_takes_over_the_push() {
     // (Today's slide; a ride's twin is in the contact ride tests.)
     crate::cmd::motion::contact_ride::counts::curves(false);
     let mut s = probe(Extra::Bump);
     let r = reach(&mut s, -20.0, json!({"slide": true}));
-    assert_eq!(r["reached"], false, "{r}");
+    // The bump met H's edge with the sleeve on it: it is held too, and J pushes H on by it, the
+    // sleeve let go of (the reply lists only the bump).
+    assert_eq!(r["reached"], true, "{r}");
     assert_eq!(held(&r).len(), 1, "{r}");
-    let stop = &r["stopped_by_contact"];
-    assert!(stop.is_object() && r["slid"].get("stopped_by_feature_end").is_none(), "{r}");
-    // The bump met H's edge, the sleeve still on it.
-    let bump = from_edge(&s, "J", (43.0, 4.5), FACE_X, true) - 1.0;
-    assert!(bump > 0.0 && bump < 1e-3, "{bump}");
+    assert_eq!((held(&r)[0]["by"].as_str(), held(&r)[0]["on"].as_str()), (Some("arc"), Some("edge")), "{r}");
+    // The bump ends at its distance off H's edge; the sleeve clear of it.
+    let (sleeve, bump) = (from_edge(&s, "J", S0, FACE_X, true), from_edge(&s, "J", (43.0, 4.5), FACE_X, true));
+    assert!(bump - 1.0 > 0.0 && bump - 1.0 < 1e-3, "{bump}");
     let d = held(&r)[0]["distance"].as_f64().unwrap_or(f64::NAN);
-    assert!((from_edge(&s, "J", S0, FACE_X, true) - d).abs() < 1e-6);
-    let hj = value(&mut s, "HJ");
-    assert!(hj < -1.0 && hj > -20.0, "{hj}");
+    assert!((bump - d).abs() < 1e-4, "{bump} {d}");
+    assert!(sleeve > RS, "{sleeve}");
+    assert!((value(&mut s, "HJ") + 20.0).abs() < 1e-6);
     clear(&mut s);
 }
 

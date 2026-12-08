@@ -11,9 +11,17 @@
 //! and every position the drive takes has it at the distance held with both its points on their
 //! features; where a point runs off the end of its edge or round, the drive stops there. Anything
 //! that goes otherwise gives the reach as it was without sliding.
+//!
+//! A part lying flat on another touches it in two places at once: a stop on a second place of a
+//! pair already held holds that place too. A touch only pushes: where the touches held leave
+//! nothing that moves toward the target, or stop the reach short on their loops, the slide lets go
+//! of one of them (each tried in turn, the one that gets the point nearest kept) and goes on with the
+//! rest. A touch let go of is checked for contact again like any other place of the two parts:
+//! the drive stops where they meet there.
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::f64::consts::TAU;
+use std::sync::Arc;
 
 use cad_geom::det::DetMath;
 use solidcraft_doc::joints::{self, Joint, JointExprs, JointKind, JointOrigin, Snap};
@@ -126,6 +134,8 @@ struct Hold {
     round: Option<Round>,
     /// Held from where the hold starts on (NaN before).
     distance: f64,
+    /// Its distance is to be taken again where the next drive starts.
+    fresh: bool,
     report: HeldTouch,
 }
 
@@ -171,7 +181,7 @@ impl Hold {
         };
         // The distance is taken when the hold starts (`drive`).
         let report = HeldTouch { a: on_name.to_string(), b: by_name.to_string(), on: on_kind.into(), by: by_kind.into(), distance: f64::NAN };
-        Some(Hold { on, by, pair, key: touch.key, along, point, round, distance: f64::NAN, report })
+        Some(Hold { on, by, pair, key: touch.key, along, point, round, distance: f64::NAN, fresh: false, report })
     }
 
     /// The distance of the point from the edge or the axis where `on` and `by` stand, and whether
@@ -336,27 +346,36 @@ pub(crate) fn slide(s: &mut Session, asked: &joints::Reach, stop: &ContactStop, 
 
 fn slide_from(s: &mut Session, asked: &joints::Reach, stop: &ContactStop, frame: &FrameChecks) -> Option<Slid> {
     let mut held: Vec<Hold> = Vec::new();
+    // The touches the reply lists as held: each as it was when first held, while it is still held.
+    let mut listed: Vec<Hold> = Vec::new();
     let mut report =
         SlideReport { held: Vec::new(), stopped_by_feature_end: None, nothing_left_free: None, stopped_by_held_loop: None, followed_curve: None };
     let mut stop = stop.clone();
     let mut last = Some(stop.clone());
     let mut moved = BTreeSet::new();
     let mut budget = None;
+    let tried = Tried::default();
     for round in 0..ROUNDS {
-        // Another contact of two parts already held: it stops there.
-        if held.iter().any(|h| (h.report.a == stop.a && h.report.b == stop.b) || (h.report.a == stop.b && h.report.b == stop.a)) {
-            break;
-        }
         let geometry = ContactGeometry::new(s).ok()?;
         let frames = geometry.frames(s).ok()?;
         let band = geometry.touch_band();
-        let Some(groups) = touches_held(s, &geometry, &frames, &stop, band) else {
+        // Another contact of two parts already held: the places of theirs not held yet (none: it
+        // stops there).
+        let Some(groups) = touches_held(s, &geometry, &frames, &stop, band, &held) else {
             // The first touch can't be held: the reach stands as it stopped.
             if round == 0 {
                 return no("the touch can't be held");
             }
             break;
         };
+        // The touches held before are measured again where this round starts.
+        for h in &mut held {
+            h.fresh = true;
+        }
+        let here = Here { s: &*s, asked, geometry: &geometry, frames: &frames, band, frame, tried: &tried };
+        // Places the others held already keep where they are along the way the reach asks are not
+        // held too: a part lying flat on another, along it, is held at one of its places.
+        let groups = here.implied_out(&held, groups);
         // Where two features of a part run on smoothly into each other at the touch, either may be the
         // one it goes on along: the first that gets anywhere. One gets nowhere where it runs off its
         // feature where the step starts, or where holding it can't be driven at all.
@@ -364,7 +383,7 @@ fn slide_from(s: &mut Session, asked: &joints::Reach, stop: &ContactStop, frame:
         let (now, done) = loop {
             let mut now = held.clone();
             now.extend(groups.iter().zip(&pick).filter_map(|(g, k)| g.get(*k).cloned()));
-            let done = drive(s, asked, &mut now, &geometry, &frames, band, frame);
+            let done = here.drive(&mut now, None);
             let other = |g: &usize| pick.get(*g).is_some_and(|k| k + 1 < groups[*g].len());
             let nowhere = match &done {
                 Some(Trial::Driven { feature_end: Some((at, off)), .. }) if *at <= AT_START => off.checked_sub(held.len()).filter(other),
@@ -375,7 +394,13 @@ fn slide_from(s: &mut Session, asked: &joints::Reach, stop: &ContactStop, frame:
                 pick[g] += 1;
                 continue;
             }
-            break (now, done?);
+            break (now, done);
+        };
+        // Held all together, the touches leave nothing that moves toward the target, or stop it short:
+        // one of them let go of, where that gets the point nearer.
+        let (now, done) = match here.let_go(now, done) {
+            (now, Some(done)) => (now, done),
+            (_, None) => return None,
         };
         let Trial::Driven { t, stopped, feature_end, held_loop, budget: ran } = done else {
             report.nothing_left_free = Some([stop.a.clone(), stop.b.clone()]);
@@ -395,7 +420,10 @@ fn slide_from(s: &mut Session, asked: &joints::Reach, stop: &ContactStop, frame:
         if !same_places(&super::positions(s), &super::positions(&t)) {
             return no("the design's own solve places the parts elsewhere");
         }
-        report.held.extend(now[held.len()..].iter().map(|h| h.report.clone()));
+        // A touch let go of is no longer listed.
+        listed.extend(now.iter().filter(|h| !held.iter().any(|x| x.same(h))).cloned());
+        listed.retain(|h| now.iter().any(|x| x.same(h)));
+        report.held = listed.iter().map(|h| h.report.clone()).collect();
         held = now;
         if ran.is_some() {
             // Short of all else that would stop it: the next step goes on from here.
@@ -428,7 +456,7 @@ fn slide_from(s: &mut Session, asked: &joints::Reach, stop: &ContactStop, frame:
 /// The touches of the two parts `stop` names, where `s` stands, as holds: one list per place they
 /// touch (more than one hold where a feature runs on smoothly into another there). `None` when
 /// there is one that can't be held, or none.
-fn touches_held(s: &Session, geometry: &ContactGeometry, frames: &[Mat], stop: &ContactStop, band: f64) -> Option<Vec<Vec<Hold>>> {
+fn touches_held(s: &Session, geometry: &ContactGeometry, frames: &[Mat], stop: &ContactStop, band: f64, held: &[Hold]) -> Option<Vec<Vec<Hold>>> {
     let mut groups: Vec<(Vec<(Vec3, Vec3)>, Vec<Hold>)> = Vec::new();
     let name = |i: usize| -> Option<(BodyName, String)> {
         let body = geometry.body_name(i)?;
@@ -438,13 +466,21 @@ fn touches_held(s: &Session, geometry: &ContactGeometry, frames: &[Mat], stop: &
         Some((body, o.name.clone()))
     };
     for pair in geometry.bodies_of(&stop.a, &stop.b) {
-        let Some((gap, touches)) = geometry.touches(pair, frames) else { continue };
+        // Two parts already held at one place: their other places within the bands a touch may be
+        // held at (one place is held a little further off than where the drive stops at another).
+        let again = held.iter().any(|h| h.pair == pair_names(geometry, pair).unwrap_or_default());
+        let more = if again { NEAR_BANDS * band } else { 0.0 };
+        let Some((gap, touches)) = geometry.touches_within(pair, frames, more) else { continue };
         if !(gap <= NEAR_BANDS * band) {
             continue;
         }
         let ((first, a), (second, b)) = (name(pair.0)?, name(pair.1)?);
         for touch in &touches {
             let hold = Hold::of(touch, (first.clone(), second.clone()), (&a, &b));
+            // A place held already, or one that is not touching.
+            if again && (touch.gap > NEAR_BANDS * band || hold.as_ref().is_some_and(|h| held.iter().any(|x| x.same(h)))) {
+                continue;
+            }
             // A straight piece on a straight piece touches where an end of one is: the corner there,
             // or the round it runs into, is a touch of its own, which is held.
             if hold.is_none() && matches!((touch.a.shape, touch.b.shape), (Shape::Edge { .. }, Shape::Edge { .. })) {
@@ -464,6 +500,183 @@ fn touches_held(s: &Session, geometry: &ContactGeometry, frames: &[Mat], stop: &
     (!groups.is_empty() && groups.iter().all(|g| !g.is_empty())).then_some(groups)
 }
 
+impl Hold {
+    /// Whether two holds are of one place of two parts: the same pieces of their outlines.
+    fn same(&self, other: &Hold) -> bool {
+        self.pair == other.pair && self.key == other.key
+    }
+}
+
+/// The names of the bodies `pair` of `geometry`, as a hold has them.
+fn pair_names(geometry: &ContactGeometry, pair: (usize, usize)) -> Option<(BodyName, BodyName)> {
+    Some((geometry.body_name(pair.0)?, geometry.body_name(pair.1)?))
+}
+
+/// What a step has tried on its trial copies, each by the design of the copy (to the last bit, the
+/// touches it holds placed in it as joints): the reach on it, and how each drive of it ended. A trial
+/// tried again gives what it gave, and is not worked out again: the rank test of a place reaches with
+/// the holds the drive before it held, often from where that drive stopped at once, and a let-go
+/// trial that keeps them drives as that one did.
+#[derive(Default)]
+struct Tried(RefCell<Vec<Tryout>>);
+
+/// A trial copy tried ([`Tried`]).
+struct Tryout {
+    design: Arc<Document>,
+    reached: Result<joints::Reached, String>,
+    /// Each drive of it: what it held ([`Holding`]), and how far the point ended from the
+    /// target (`None`: it got nowhere, or could not be driven).
+    driven: Vec<(Holding, Option<f64>)>,
+}
+
+/// What a drive holds beyond its trial design: each touch (its pair and pieces), and the touch band.
+type Holding = (Vec<((BodyName, BodyName), TouchKey)>, f64);
+
+impl Tried {
+    /// The reach `asked` on the trial `t`: as worked out before on the same design, else worked out
+    /// and kept.
+    fn reach(&self, t: &Session, asked: &joints::Reach) -> Result<joints::Reached, String> {
+        if let Some(x) = self.0.borrow().iter().find(|x| *x.design == *t.doc) {
+            return x.reached.clone();
+        }
+        let reached = joints::reach(&t.doc, &t.model.state(), asked);
+        self.0.borrow_mut().push(Tryout { design: t.doc.clone(), reached: reached.clone(), driven: Vec::new() });
+        reached
+    }
+
+    /// How a drive of the design `design` holding `holding` ended before: `None` where there was none;
+    /// `Some(None)` where it got nowhere.
+    fn driven(&self, design: &Document, holding: &Holding) -> Option<Option<f64>> {
+        let tried = self.0.borrow();
+        let x = tried.iter().find(|x| *x.design == *design)?;
+        x.driven.iter().find(|(h, _)| h == holding).map(|(_, miss)| *miss)
+    }
+
+    /// Keeps how a drive of the design `design` holding `holding` ended (after [`Tried::reach`] on it).
+    fn drove(&self, design: &Document, holding: Holding, miss: Option<f64>) {
+        if let Some(x) = self.0.borrow_mut().iter_mut().find(|x| *x.design == *design) {
+            x.driven.push((holding, miss));
+        }
+    }
+}
+
+/// A round of a step, where it starts: what it tries its holds on.
+struct Here<'a> {
+    s: &'a Session,
+    asked: &'a joints::Reach,
+    geometry: &'a ContactGeometry,
+    frames: &'a [Mat],
+    band: f64,
+    /// What is left of the reach's `frame_checks`, which its drives take from.
+    frame: &'a FrameChecks,
+    tried: &'a Tried,
+}
+
+impl Here<'_> {
+    /// `groups` (of [`touches_held`]) less those whose place the others keep: in turn, the reach on a
+    /// trial holding `held` and the groups kept so far (the first hold of each), and where it ends,
+    /// how far the group's first hold has moved from its distance. No further than a held touch may
+    /// be from its distance: kept by the others along the way the reach asks (the rank of the holds,
+    /// along that way), and not held. A group the reach can't be tried for is kept.
+    fn implied_out(&self, held: &[Hold], groups: Vec<Vec<Hold>>) -> Vec<Vec<Hold>> {
+        if groups.len() + held.len() < 2 {
+            return groups;
+        }
+        let tol = (0.25 * self.band).max(1e-6);
+        let mut kept: Vec<Vec<Hold>> = Vec::new();
+        for g in groups {
+            let Some(first) = g.first() else { continue };
+            if held.is_empty() && kept.is_empty() {
+                kept.push(g);
+                continue;
+            }
+            let mut with: Vec<Hold> = held.to_vec();
+            with.extend(kept.iter().filter_map(|k| k.first().cloned()));
+            if self.moved_by(&mut with, first).is_some_and(|m| m.abs() <= tol) {
+                continue;
+            }
+            kept.push(g);
+        }
+        kept
+    }
+
+    /// How far the distance of `touch` changes where the reach on a trial holding `holds` ends;
+    /// `None` where that can't be told.
+    fn moved_by(&self, holds: &mut [Hold], touch: &Hold) -> Option<f64> {
+        let (geometry, frames) = (self.geometry, self.frames);
+        let mut t = self.s.scratch();
+        for (k, h) in holds.iter_mut().enumerate() {
+            let (on, by) = (frames.get(geometry.body_named(&h.on)?)?, frames.get(geometry.body_named(&h.by)?)?);
+            let distance = if h.distance.is_nan() || h.fresh { h.measure(on, by)?.0 } else { h.distance };
+            let mut h = h.clone();
+            h.distance = distance;
+            let id = t.doc_mut().allocate_id().ok()?;
+            let joint = h.joint(&t.doc, on, by, id, format!("Touch {}", k + 1))?;
+            t.doc_mut().assembly.joints.push(joint);
+        }
+        super::super::joints::place_grounded(&mut t, &joints::Held::new());
+        let reached = self.tried.reach(&t, self.asked).ok()?;
+        if reached.values.is_empty() {
+            return None;
+        }
+        let doc = t.doc_mut();
+        for (id, q) in &reached.values {
+            if let Some(j) = doc.assembly.joints.iter_mut().find(|j| j.id == *id) {
+                j.values.clone_from(q);
+            }
+        }
+        super::super::joints::place_grounded(&mut t, &joints::Held::new());
+        let there = geometry.frames(&t).ok()?;
+        let at = |f: &[Mat]| -> Option<f64> {
+            touch.measure(f.get(geometry.body_named(&touch.on)?)?, f.get(geometry.body_named(&touch.by)?)?).map(|m| m.0)
+        };
+        Some(at(&there)? - at(frames)?)
+    }
+
+    /// A touch only pushes. Where `holds` held all together leave nothing that moves toward the
+    /// target (`done` none or [`Trial::NothingFree`]), or the reach on the trial stops short on their
+    /// loops, each of two or more is let go of in turn and the rest driven: the trial that ends with
+    /// the point nearest the target, nearer than with all of them, is kept, with the holds it kept.
+    /// Else `holds` and `done` as they were. The touch let go of is no longer left out of the contact
+    /// checks of the drive: where its two parts meet again there, the drive stops.
+    fn let_go(&self, holds: Vec<Hold>, done: Option<Trial>) -> (Vec<Hold>, Option<Trial>) {
+        let short = match &done {
+            None | Some(Trial::NothingFree) => true,
+            Some(Trial::Driven { held_loop, .. }) => held_loop.is_some(),
+        };
+        if !short || holds.len() < 2 {
+            return (holds, done);
+        }
+        let base = match &done {
+            Some(Trial::Driven { t, .. }) => miss(t, self.asked),
+            _ => miss(self.s, self.asked),
+        };
+        let Some(base) = base else { return (holds, done) };
+        let beat = base - joints::REACH_TOL;
+        let mut best: Option<(f64, Vec<Hold>, Trial)> = None;
+        for k in 0..holds.len() {
+            let mut fewer = holds.clone();
+            fewer.remove(k);
+            let Some(trial @ Trial::Driven { .. }) = self.drive(&mut fewer, Some(beat)) else { continue };
+            let Trial::Driven { t, .. } = &trial else { continue };
+            let Some(m) = miss(t, self.asked) else { continue };
+            if m < beat && best.as_ref().is_none_or(|b| m < b.0) {
+                best = Some((m, fewer, trial));
+            }
+        }
+        match best {
+            Some((_, fewer, trial)) => (fewer, Some(trial)),
+            None => (holds, done),
+        }
+    }
+}
+
+/// How far the point `asked` takes is from its target where `s` stands.
+fn miss(s: &Session, asked: &joints::Reach) -> Option<f64> {
+    let world = if asked.path.is_empty() { joints::occurrence_world(&s.doc, asked.occurrence) } else { s.doc.path_placement(&asked.path)?.1 };
+    Some(apply_point(&world, asked.point).dist(asked.to))
+}
+
 /// A step tried on the trial copy.
 enum Trial {
     /// The touches held leave nothing that moves toward the target.
@@ -475,82 +688,105 @@ enum Trial {
     Driven { t: Box<Session>, stopped: Option<ContactStop>, feature_end: Option<(f64, usize)>, held_loop: Option<usize>, budget: Option<BudgetStop> },
 }
 
-/// Drives the reach on a copy of `s` with `holds` held as joints (their distances taken where
-/// `frames` of `geometry` has them). `None` when it can't be driven as held. `frame`: what is left of
-/// the reach's `frame_checks`.
-fn drive(
-    s: &Session,
-    asked: &joints::Reach,
-    holds: &mut [Hold],
-    geometry: &ContactGeometry,
-    frames: &[Mat],
-    band: f64,
-    frame: &FrameChecks,
-) -> Option<Trial> {
-    let mut t = s.scratch();
-    let mut ids = Vec::new();
-    for (k, h) in holds.iter_mut().enumerate() {
-        let (on, by) = (frames.get(geometry.body_named(&h.on)?)?, frames.get(geometry.body_named(&h.by)?)?);
-        // A touch held earlier in the step keeps the distance it was held at.
-        if h.distance.is_nan() {
-            h.distance = h.measure(on, by)?.0;
-            h.report.distance = h.distance;
+impl Here<'_> {
+    /// Drives the reach on a copy of the round's design with `holds` held as joints (their distances
+    /// taken where the round starts). `None` when it can't be driven as held. With `beat`, `None` too
+    /// where the same trial was driven before in the step and ended no nearer the target than that
+    /// (driven again, it would end there again).
+    fn drive(&self, holds: &mut [Hold], beat: Option<f64>) -> Option<Trial> {
+        let (geometry, frames, band) = (self.geometry, self.frames, self.band);
+        let mut t = self.s.scratch();
+        let mut ids = Vec::new();
+        for (k, h) in holds.iter_mut().enumerate() {
+            let (on, by) = (frames.get(geometry.body_named(&h.on)?)?, frames.get(geometry.body_named(&h.by)?)?);
+            // Each round takes the distance of every touch it holds where it starts: a touch held
+            // earlier in the step was kept within the tolerance of its distance, which a second touch
+            // held with it has to agree with exactly (where a corner straight below a pivot is held,
+            // the distance changes with the square of the turn, and the tolerance with it would be a
+            // turn of degrees).
+            if h.distance.is_nan() || h.fresh {
+                h.distance = h.measure(on, by)?.0;
+                h.report.distance = h.distance;
+                h.fresh = false;
+            }
+            let id = t.doc_mut().allocate_id().ok()?;
+            ids.push(id);
+            let joint = h.joint(&t.doc, on, by, id, format!("Touch {}", k + 1))?;
+            t.doc_mut().assembly.joints.push(joint);
         }
-        let id = t.doc_mut().allocate_id().ok()?;
-        ids.push(id);
-        let joint = h.joint(&t.doc, on, by, id, format!("Touch {}", k + 1))?;
-        t.doc_mut().assembly.joints.push(joint);
+        // The trial solved where it stands moves nothing.
+        let before = super::positions(&t);
+        super::super::joints::place_grounded(&mut t, &joints::Held::new());
+        if !same_places(&before, &super::positions(&t)) {
+            return no("the trial's solve moves the parts where they stand");
+        }
+        let design = t.doc.clone();
+        let holding: Holding = (holds.iter().map(|h| (h.pair.clone(), h.key)).collect(), band);
+        // A drive takes from what is left of the frame's checks: one not driven again would leave the
+        // next more of them.
+        if let Some(beat) = beat
+            && self.frame.get().is_none()
+            && self.tried.driven(&design, &holding).is_some_and(|m| m.is_none_or(|m| m >= beat))
+        {
+            return None;
+        }
+        let done = self.drive_trial(t, holds, &ids);
+        let end = match &done {
+            Some(Trial::Driven { t, .. }) => miss(t, self.asked),
+            _ => None,
+        };
+        self.tried.drove(&design, holding, end);
+        done
     }
-    // The trial solved where it stands moves nothing.
-    let before = super::positions(&t);
-    super::super::joints::place_grounded(&mut t, &joints::Held::new());
-    if !same_places(&before, &super::positions(&t)) {
-        return no("the trial's solve moves the parts where they stand");
-    }
-    let reached = joints::reach(&t.doc, &t.model.state(), asked);
-    let still = |r: &joints::Reached| {
-        r.values.iter().all(|(id, q)| {
-            t.doc.assembly.joints.iter().find(|j| j.id == *id).is_some_and(|j| j.values.iter().zip(q).all(|(a, b)| (a - b).abs() <= SLACK))
-        })
-    };
-    let want: Vec<(u64, Vec<f64>)> = match &reached {
-        Ok(r) if !r.values.is_empty() && !still(r) => r.values.iter().map(|(id, q)| (*id, q.clone())).collect(),
-        _ => return Some(Trial::NothingFree),
-    };
-    // A loop that stopped the reach short: a held touch's (by its joint), or, closing through the
-    // holds, the last held.
-    let held_loop =
-        reached.as_ref().ok().and_then(|r| r.stopped_by_loop).map(|id| ids.iter().position(|j| *j == id).unwrap_or(holds.len().saturating_sub(1)));
-    let holds = Holds {
-        holds: holds.to_vec(),
+
+    /// [`Here::drive`] on the trial `t`, which holds `holds` as the joints `ids`.
+    fn drive_trial(&self, mut t: Session, holds: &[Hold], ids: &[u64]) -> Option<Trial> {
+        let reached = self.tried.reach(&t, self.asked);
+        let still = |r: &joints::Reached| {
+            r.values.iter().all(|(id, q)| {
+                t.doc.assembly.joints.iter().find(|j| j.id == *id).is_some_and(|j| j.values.iter().zip(q).all(|(a, b)| (a - b).abs() <= SLACK))
+            })
+        };
+        let want: Vec<(u64, Vec<f64>)> = match &reached {
+            Ok(r) if !r.values.is_empty() && !still(r) => r.values.iter().map(|(id, q)| (*id, q.clone())).collect(),
+            _ => return Some(Trial::NothingFree),
+        };
+        // A loop that stopped the reach short: a held touch's (by its joint), or, closing through the
+        // holds, the last held.
+        let held_loop = reached
+            .as_ref()
+            .ok()
+            .and_then(|r| r.stopped_by_loop)
+            .map(|id| ids.iter().position(|j| *j == id).unwrap_or(holds.len().saturating_sub(1)));
+        let tol = (0.25 * self.band).max(1e-6);
         // Wide enough for the pieces next to a held one, narrow enough for another touch of the two.
-        around: (1e3 * band).min(0.1),
-        tol: (0.25 * band).max(1e-6),
-        bodies: RefCell::default(),
-        off: Cell::default(),
-    };
-    // Past a contact check's budget, to the last position checked clear.
-    let (out, _) = match super::drive_holding(&mut t, &want, &BTreeSet::new(), true, Some(&holds), frame) {
-        Ok(done) => done,
-        Err(e) => return no(&format!("the drive: {e}")),
-    };
-    let off = holds.off.get();
-    // Where it ended: nothing passes into anything, and the touches are as held.
-    let mut check = ContactGeometry::new(&t).ok()?;
-    if !check.overlaps(&t, &mut Spent::default(), true).ok()?.is_empty()
-        || !holds.attach(&mut check)
-        || holds.state(&check.frames(&t).ok()?) != State::On
-    {
-        return no("where it ended, parts pass into each other or a touch is not as held");
+        let around = (1e3 * self.band).min(0.1);
+        let holds_of = |holds: Vec<Hold>| Holds { holds, around, tol, bodies: RefCell::default(), off: Cell::default() };
+        let driven = holds_of(holds.to_vec());
+        // Past a contact check's budget, to the last position checked clear.
+        let (out, _) = match super::drive_holding(&mut t, &want, &BTreeSet::new(), true, Some(&driven), self.frame) {
+            Ok(done) => done,
+            Err(e) => return no(&format!("the drive: {e}")),
+        };
+        let off = driven.off.get();
+        // Where it ended: nothing passes into anything, and the touches are as held.
+        let mut check = ContactGeometry::new(&t).ok()?;
+        if !check.overlaps(&t, &mut Spent::default(), true).ok()?.is_empty()
+            || !driven.attach(&mut check)
+            || driven.state(&check.frames(&t).ok()?) != State::On
+        {
+            return no("where it ended, parts pass into each other or a touch is not as held");
+        }
+        let stopped =
+            out.get("stopped_by_contact").filter(|v| v.is_object()).map(|v| serde_json::from_value::<ContactStop>(v.clone())).transpose().ok()?;
+        let feature_end = match out.get("stopped_by_feature_end").and_then(|v| v["fraction"].as_f64()) {
+            Some(fraction) => Some((fraction, off?)),
+            None => None,
+        };
+        let budget =
+            out.get("stopped_by_budget").filter(|v| v.is_object()).map(|v| serde_json::from_value::<BudgetStop>(v.clone())).transpose().ok()?;
+        Some(Trial::Driven { t: Box::new(t), stopped, feature_end, held_loop, budget })
     }
-    let stopped =
-        out.get("stopped_by_contact").filter(|v| v.is_object()).map(|v| serde_json::from_value::<ContactStop>(v.clone())).transpose().ok()?;
-    let feature_end = match out.get("stopped_by_feature_end").and_then(|v| v["fraction"].as_f64()) {
-        Some(fraction) => Some((fraction, off?)),
-        None => None,
-    };
-    let budget = out.get("stopped_by_budget").filter(|v| v.is_object()).map(|v| serde_json::from_value::<BudgetStop>(v.clone())).transpose().ok()?;
-    Some(Trial::Driven { t: Box::new(t), stopped, feature_end, held_loop, budget })
 }
 
 /// A touch a reach that followed a contact curve held, as a slide reports it: `touch` of the bodies

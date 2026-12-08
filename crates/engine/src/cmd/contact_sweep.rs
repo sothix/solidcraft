@@ -824,9 +824,15 @@ impl ContactGeometry {
     /// their gap; `None` when they are not flat parts along one direction there, or their outlines do
     /// not give the gap there ([`FlatPair::gap`]).
     pub(super) fn touches(&self, bodies: (usize, usize), frames: &[Mat]) -> Option<(f64, Vec<Touch>)> {
+        self.touches_within(bodies, frames, 0.0)
+    }
+
+    /// [`ContactGeometry::touches`] with the touches up to `more` (mm) further apart than the nearest
+    /// ([`FlatPair::touches_within`]).
+    pub(super) fn touches_within(&self, bodies: (usize, usize), frames: &[Mat], more: f64) -> Option<(f64, Vec<Touch>)> {
         let pair = self.flat_pair(bodies, frames)?;
         let none = MetLayers::default();
-        Some((pair.gap(&none)?, pair.touches(&none)))
+        Some((pair.gap(&none)?, pair.touches_within(&none, more)))
     }
 
     /// The gap between two flat bodies where `frames` has them ([`FlatPair::gap`] of all their

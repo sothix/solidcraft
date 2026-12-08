@@ -1,4 +1,6 @@
 //! Two flat parts where they stand: whether they share volume, and how far apart they are.
+use std::borrow::Cow;
+
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel::{BoolOp, planar_regions_boolean};
 use solidcraft_math::prelude::*;
@@ -32,7 +34,7 @@ impl MetLayers {
 /// Two flat parts where they stand, in the plane of the first.
 pub struct FlatPair<'a> {
     pub(crate) along: (usize, usize),
-    pub(crate) a: &'a [Layer],
+    pub(crate) a: Cow<'a, [Layer]>,
     pub(crate) b: Vec<Layer>,
     /// The planes of the two outlines, each in its own body's frame.
     pub(crate) planes: (Plane, Plane),
@@ -74,17 +76,41 @@ impl<'a> FlatPair<'a> {
             if arcs.mirrored { l.reversed() } else { l }
         };
         let regions = |rs: &[Region2]| rs.iter().map(|r| Region2 { outer: moved(&r.outer), holes: r.holes.iter().map(moved).collect() }).collect();
-        let layers = b.layers.iter().map(|l| {
+        // Against a part the same all through, a layer with holes across is what it has between the
+        // levels the two share ([`Outline::narrowed`]).
+        let alone = |o: &Outline| match o.layers.as_slice() {
+            [l] if l.least.is_none() => Some((l.lo, l.hi)),
+            _ => None,
+        };
+        let (a_alone, b_alone) = (alone(a), alone(b));
+        let layers = b.layers.iter().enumerate().map(|(i, l)| {
             let (p, q) = (shift + facing * l.lo, shift + facing * l.hi);
             let (lo, hi) = (p.min(q), p.max(q));
+            let narrowed = a_alone.and_then(|(x, y)| {
+                let (p, q) = (facing * (x - shift), facing * (y - shift));
+                b.narrowed(i, p.min(q), p.max(q))
+            });
+            let l = narrowed.as_deref().unwrap_or(l);
             Layer {
                 least: l.least.as_ref().map(|least| Box::new(Layer::new(lo, hi, regions(&least.regions)))),
                 ..Layer::new(lo, hi, regions(&l.regions))
             }
         });
         let layers: Vec<Layer> = layers.collect();
+        let mut own: Cow<'a, [Layer]> = Cow::Borrowed(&a.layers);
+        if let [one] = layers.as_slice()
+            && b_alone.is_some()
+        {
+            for i in 0..a.layers.len() {
+                if let Some(narrowed) = a.narrowed(i, one.lo, one.hi)
+                    && let Some(at) = own.to_mut().get_mut(i)
+                {
+                    *at = (*narrowed).clone();
+                }
+            }
+        }
         let (planes, a_to_b, b_levels) = ((a.plane, b.plane), b_to_a.inverse(), b.layers.iter().map(|l| (l.lo, l.hi)).collect());
-        layers.iter().all(Layer::is_usable).then_some(Self { along: (ia, ib), a: &a.layers, b: layers, planes, a_to_b, b_levels })
+        layers.iter().all(Layer::is_usable).then_some(Self { along: (ia, ib), a: own, b: layers, planes, a_to_b, b_levels })
     }
 
     /// How many pairs of segments a check compares at most.

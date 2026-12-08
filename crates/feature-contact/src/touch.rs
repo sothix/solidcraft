@@ -15,6 +15,23 @@ use crate::{Layer, READ};
 pub const SAME_GAP: f64 = 1e-6;
 /// How far an outline may turn where two of its pieces meet and still run on smoothly there (rad).
 const SMOOTH: f64 = 1e-6;
+/// How much further apart than the nearest the same pieces met on another layer may be and still
+/// lead in its place (mm): the same face of a part on two of its layers, apart by rounding alone.
+const TIED: f64 = 1e-9;
+
+/// Whether two shapes lie on the same line, circle or point, to [`TIED`].
+fn same_carrier(x: &Shape, y: &Shape) -> bool {
+    let on_line = |a: Vec2, b: Vec2, p: Vec2| (b - a).len() > TIED && ((b - a).perp().dot(p - a) / (b - a).len()).abs() <= TIED;
+    match (*x, *y) {
+        (Shape::Edge { a, b }, Shape::Edge { a: c, b: d }) => on_line(a, b, c) && on_line(a, b, d),
+        (Shape::Arc { center: c, radius: r, convex: v, .. }, Shape::Arc { center: d, radius: q, convex: w, .. }) => {
+            v == w && (c - d).len() <= TIED && (r - q).abs() <= TIED
+        }
+        (Shape::Corner { at: p, .. }, Shape::Corner { at: q, .. }) => (p - q).len() <= TIED,
+        (Shape::Cap, Shape::Cap) => true,
+        _ => false,
+    }
+}
 
 /// What of an outline is nearest the other part, in the plane of the outline. The material is to the
 /// left of a piece, going from its start to its end.
@@ -95,7 +112,8 @@ type Key = ((usize, usize), Piece, Piece);
 impl FlatPair<'_> {
     /// Where the two parts come nearest, for a placement where they are clear of each other: every
     /// pair of features, one of each outline, no more than [`SAME_GAP`] further apart than the
-    /// nearest, nearest first (equal gaps in the order of the layers and of their outlines' pieces).
+    /// nearest, nearest first (equal gaps in the order of the layers and of their outlines' pieces,
+    /// and the nearest pieces on several layers first on the first of them, [`TIED`]).
     /// The layers looked at, and the least gap, are [`FlatPair::gap`]'s for `met`, to the last bit.
     /// Empty when there is nothing to measure, or the outlines do not give the gap.
     pub fn touches(&self, met: &MetLayers) -> Vec<Touch> {
@@ -167,9 +185,25 @@ impl FlatPair<'_> {
                 }
             }
         }
-        let mut touches: Vec<Touch> = found.into_iter().map(|(_, t)| t).collect();
-        touches.sort_by(|x, y| x.gap.total_cmp(&y.gap));
-        touches
+        let mut touches: Vec<(usize, Touch)> = found.into_iter().map(|(_, t)| t).enumerate().collect();
+        touches.sort_by(|(_, x), (_, y)| x.gap.total_cmp(&y.gap));
+        // Of the nearest pieces met again on other layers, the first found, so that the same one
+        // leads from one placement to the next, at the least gap.
+        if let Some((_, nearest)) = touches.first().copied() {
+            let twin = touches
+                .iter()
+                .enumerate()
+                .take_while(|(_, (_, t))| t.gap <= least + TIED)
+                .filter(|(_, (_, t))| same_carrier(&t.a.shape, &nearest.a.shape) && same_carrier(&t.b.shape, &nearest.b.shape))
+                .min_by_key(|(_, (i, _))| *i)
+                .map(|(k, _)| k);
+            if let Some(k) = twin.filter(|&k| k > 0) {
+                let (_, mut first) = touches.remove(k);
+                first.gap = least;
+                touches.insert(0, (usize::MAX, first));
+            }
+        }
+        touches.into_iter().map(|(_, t)| t).collect()
     }
 
     /// How far apart the line, circle or point that each piece of `key` lies on are (mm), for pieces

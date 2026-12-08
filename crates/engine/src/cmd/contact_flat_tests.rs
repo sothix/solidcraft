@@ -1,5 +1,6 @@
-//! `joint.reach` with `slide` where parts lie flat against each other: a block pushes another that it
-//! meets square on, face to face. Each drag run riding and as today's slide (curves off).
+//! `joint.reach` with `slide` where parts lie flat against each other: a bar lying flat on a face
+//! slides along it until it meets the shoulder at the face's end, and a block pushes another that
+//! it meets square on, face to face. Each drag run riding and as today's slide (curves off).
 
 use serde_json::Value;
 use solidcraft_derive::json;
@@ -28,6 +29,67 @@ fn reach(s: &mut Session, occ: &str, at: Vec3, to: (f64, f64, f64), curves: bool
     let r = run(s, "joint.reach", json!({"occurrence": occ, "at": [at.x, at.y, at.z], "point": [to.0, to.1, to.2], "slide": true}));
     counts::curves(true);
     r
+}
+
+/// A bar (x -45..-20, y 77..87, a round r 4 about its pin at (-45, 82), one r 5 at its free end)
+/// lying flat on a grounded stop's face y 77 (x -60..30), on a pin in a slot along x; the stop's
+/// shoulder (x 10..30) stands up past the face at its right end.
+fn flat_bar() -> Session {
+    let mut s = Session::default();
+    let r = |s: &mut Session, cmd: &str, p: Value| {
+        run(s, cmd, p);
+    };
+    r(&mut s, "component.create", json!({"name": "Base"}));
+    r(&mut s, "solid.box", json!({"corner": [-70, -30, -6], "length": 180, "width": 140, "height": 5, "operation": "new", "body_name": "BaseB"}));
+    r(&mut s, "component.activate", json!({"component": 0}));
+    r(&mut s, "component.create", json!({"name": "Stop"}));
+    r(&mut s, "solid.box", json!({"corner": [-60, 65, 0], "length": 90, "width": 12, "height": 5, "operation": "new", "body_name": "StopB"}));
+    r(&mut s, "solid.box", json!({"corner": [10, 76.5, 0], "length": 20, "width": 8.5, "height": 5, "operation": "join", "targets": ["StopB"]}));
+    r(&mut s, "component.activate", json!({"component": 0}));
+    r(&mut s, "component.create", json!({"name": "Bar"}));
+    r(&mut s, "solid.box", json!({"corner": [-45, 77, 0], "length": 25, "width": 10, "height": 5, "operation": "new", "body_name": "BarB"}));
+    for (x, radius) in [(-45, 4), (-20, 5)] {
+        r(
+            &mut s,
+            "solid.cylinder",
+            json!({"base": [x, 82, 0], "axis": [0, 0, 1], "radius": radius, "height": 5, "operation": "join", "targets": ["BarB"]}),
+        );
+    }
+    r(&mut s, "component.activate", json!({"component": 0}));
+    r(&mut s, "occurrence.ground", json!({"occurrence": "Base:1", "grounded": true}));
+    r(&mut s, "occurrence.ground", json!({"occurrence": "Stop:1", "grounded": true}));
+    r(
+        &mut s,
+        "joint.as_built",
+        json!({"type": "pin_slot", "a": "Base:1", "b": "Bar:1", "at": {"occurrence": "Base:1", "point": [-45, 82, 0], "z": [0, 0, 1], "x": [1, 0, 0]}, "name": "Pin"}),
+    );
+    r(&mut s, "contact.create", json!({"occurrences": ["Bar", "Stop"], "name": "BS"}));
+    r(&mut s, "contact.enable_sets", json!({"enabled": true}));
+    s
+}
+
+#[test]
+fn a_bar_lying_flat_on_a_face_slides_along_it_to_the_shoulder() {
+    for curves in [false, true] {
+        let mut s = flat_bar();
+        clear(&mut s);
+        // Dragged by its free end along the face, a little down into it, 1 mm a step.
+        let mut last = 0.0;
+        for k in 1..=40 {
+            let x = -20.0 + f64::from(k);
+            reach(&mut s, "Bar", Vec3::new(-20.0, 82.0, 2.5), (x, 81.5, 2.5), curves);
+            clear(&mut s);
+            let v = values(&mut s, "Pin");
+            let (angle, slide) = (v[0], v[1]);
+            // Lying on the face, never turned into it; no step further than the pointer went.
+            assert!((-1e-6..0.01).contains(&angle), "step {k} (curves {curves}): angle {angle}");
+            assert!(slide >= last - 1e-9 && slide - last <= 1.0 + 1e-3, "step {k} (curves {curves}): slide {last} to {slide}");
+            // Along with the pointer until its round end meets the shoulder (x 10: slide 25).
+            let want = (f64::from(k)).min(25.0);
+            assert!((slide - want).abs() < 2e-3, "step {k} (curves {curves}): slide {slide}, the pointer {want}");
+            last = slide;
+        }
+    }
 }
 
 /// Two blocks 24 x 40 on sliders along x, the second 0.001 past the first (its slider 0..10), face

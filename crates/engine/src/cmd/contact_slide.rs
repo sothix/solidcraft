@@ -86,22 +86,29 @@ struct Round {
     y: Vec3,
     start: f64,
     sweep: f64,
+    radius: f64,
+    convex: bool,
 }
 
 impl Round {
     fn of(f: &Feature) -> Option<Round> {
-        let Shape::Arc { center, start, sweep, .. } = f.shape else { return None };
-        Some(Round { center: at(f, center.x, center.y), x: f.plane.x, y: f.plane.y, start, sweep })
+        let Shape::Arc { center, start, sweep, radius, convex } = f.shape else { return None };
+        Some(Round { center: at(f, center.x, center.y), x: f.plane.x, y: f.plane.y, start, sweep, radius, convex })
     }
 
-    /// Whether the arc covers direction `d` from its centre (in its plane).
-    fn covers(&self, d: Vec3) -> bool {
+    /// Whether the arc covers direction `d` from its centre (in its plane). A convex arc is taken to
+    /// run on past its ends by the turn whose sag is `ends` (mm): where a touch held on it runs that
+    /// little way past an end, the piece the arc runs into there is no nearer than the arc's circle by
+    /// more than that sag, so the parts are no nearer than held (a round running smoothly into a flat
+    /// side, tilted a hair off the flat it rests on).
+    fn covers(&self, d: Vec3, ends: f64) -> bool {
         if self.sweep.abs() >= TAU - SLACK {
             return true;
         }
+        let slack = if self.convex && ends > 0.0 && self.radius > 0.0 { (2.0 * ends / self.radius).sqrt().max(SLACK) } else { SLACK };
         let angle = d.dot(self.y).det_atan2(d.dot(self.x));
         let along = if self.sweep >= 0.0 { (angle - self.start).rem_euclid(TAU) } else { (self.start - angle).rem_euclid(TAU) };
-        along <= self.sweep.abs() + SLACK || along >= TAU - SLACK
+        along <= self.sweep.abs() + slack || along >= TAU - slack
     }
 }
 
@@ -136,6 +143,10 @@ struct Hold {
     distance: f64,
     /// Its distance is to be taken again where the next drive starts.
     fresh: bool,
+    /// How far (mm) past the ends of its features the touch still counts as on them: 0 but for the
+    /// rounding (`SLACK`); the tolerance of its distance where a drive's end is checked, and through a
+    /// drive that starts with the touch a hair past them.
+    ends: f64,
     report: HeldTouch,
 }
 
@@ -181,7 +192,7 @@ impl Hold {
         };
         // The distance is taken when the hold starts (`drive`).
         let report = HeldTouch { a: on_name.to_string(), b: by_name.to_string(), on: on_kind.into(), by: by_kind.into(), distance: f64::NAN };
-        Some(Hold { on, by, pair, key: touch.key, along, point, round, distance: f64::NAN, fresh: false, report })
+        Some(Hold { on, by, pair, key: touch.key, along, point, round, distance: f64::NAN, fresh: false, ends: 0.0, report })
     }
 
     /// The distance of the point from the edge or the axis where `on` and `by` stand, and whether
@@ -193,17 +204,18 @@ impl Hold {
         let (distance, on_it, toward) = match self.along {
             Along::Edge { o, x, n, len } => {
                 let s = (p - o).dot(x);
-                ((p - o).dot(n), (-SLACK..=len + SLACK).contains(&s), -n)
+                let slack = self.ends.max(SLACK);
+                ((p - o).dot(n), (-slack..=len + slack).contains(&s), -n)
             }
             Along::Axis { z, round, concave } => {
                 let r = p - round.center;
                 let across = r - z * r.dot(z);
                 let u = across.normalized()?;
-                (across.len(), round.covers(u), if concave { u } else { -u })
+                (across.len(), round.covers(u, self.ends), if concave { u } else { -u })
             }
         };
         let by_it = match &self.round {
-            Some(round) => round.covers(apply_vector(&mat_inverse(&into_on)?, toward)),
+            Some(round) => round.covers(apply_vector(&mat_inverse(&into_on)?, toward), self.ends),
             None => true,
         };
         Some((distance, on_it && by_it))
@@ -383,7 +395,7 @@ fn slide_from(s: &mut Session, asked: &joints::Reach, stop: &ContactStop, frame:
         let (now, done) = loop {
             let mut now = held.clone();
             now.extend(groups.iter().zip(&pick).filter_map(|(g, k)| g.get(*k).cloned()));
-            let done = here.drive(&mut now, None);
+            let done = here.drive(&mut now, false, None);
             let other = |g: &usize| pick.get(*g).is_some_and(|k| k + 1 < groups[*g].len());
             let nowhere = match &done {
                 Some(Trial::Driven { feature_end: Some((at, off)), .. }) if *at <= AT_START => off.checked_sub(held.len()).filter(other),
@@ -393,6 +405,19 @@ fn slide_from(s: &mut Session, asked: &joints::Reach, stop: &ContactStop, frame:
             if let Some(g) = nowhere {
                 pick[g] += 1;
                 continue;
+            }
+            // Every choice ends at the end of its features where it starts: a touch held a hair past
+            // the end of its round, where that runs smoothly into a flat side (a part lying flat,
+            // tilted a hair), taken as on it.
+            if let Some(Trial::Driven { feature_end: Some((at, _)), .. }) = &done
+                && *at <= AT_START
+            {
+                let mut again = now.clone();
+                if let Some(seam @ Trial::Driven { .. }) = here.drive(&mut again, true, None)
+                    && !matches!(&seam, Trial::Driven { feature_end: Some((at, _)), .. } if *at <= AT_START)
+                {
+                    break (again, Some(seam));
+                }
             }
             break (now, done);
         };
@@ -529,8 +554,9 @@ struct Tryout {
     driven: Vec<(Holding, Option<f64>)>,
 }
 
-/// What a drive holds beyond its trial design: each touch (its pair and pieces), and the touch band.
-type Holding = (Vec<((BodyName, BodyName), TouchKey)>, f64);
+/// What a drive holds beyond its trial design: each touch (its pair and pieces, and how far past the
+/// ends of its features it counts as on them), and the touch band.
+type Holding = (Vec<((BodyName, BodyName), TouchKey, f64)>, f64);
 
 impl Tried {
     /// The reach `asked` on the trial `t`: as worked out before on the same design, else worked out
@@ -657,7 +683,7 @@ impl Here<'_> {
         for k in 0..holds.len() {
             let mut fewer = holds.clone();
             fewer.remove(k);
-            let Some(trial @ Trial::Driven { .. }) = self.drive(&mut fewer, Some(beat)) else { continue };
+            let Some(trial @ Trial::Driven { .. }) = self.drive(&mut fewer, false, Some(beat)) else { continue };
             let Trial::Driven { t, .. } = &trial else { continue };
             let Some(m) = miss(t, self.asked) else { continue };
             if m < beat && best.as_ref().is_none_or(|b| m < b.0) {
@@ -690,15 +716,21 @@ enum Trial {
 
 impl Here<'_> {
     /// Drives the reach on a copy of the round's design with `holds` held as joints (their distances
-    /// taken where the round starts). `None` when it can't be driven as held. With `beat`, `None` too
+    /// taken where the round starts). `None` when it can't be driven as held. With `seam`, a touch
+    /// that starts a hair past the end of its features (no further than the sag of the tolerance) is
+    /// taken as on them for the drive; one that starts on them, as it is. With `beat`, `None` too
     /// where the same trial was driven before in the step and ended no nearer the target than that
     /// (driven again, it would end there again).
-    fn drive(&self, holds: &mut [Hold], beat: Option<f64>) -> Option<Trial> {
+    fn drive(&self, holds: &mut [Hold], seam: bool, beat: Option<f64>) -> Option<Trial> {
         let (geometry, frames, band) = (self.geometry, self.frames, self.band);
         let mut t = self.s.scratch();
         let mut ids = Vec::new();
         for (k, h) in holds.iter_mut().enumerate() {
             let (on, by) = (frames.get(geometry.body_named(&h.on)?)?, frames.get(geometry.body_named(&h.by)?)?);
+            h.ends = 0.0;
+            if seam && !h.measure(on, by)?.1 {
+                h.ends = (0.25 * band).max(1e-6);
+            }
             // Each round takes the distance of every touch it holds where it starts: a touch held
             // earlier in the step was kept within the tolerance of its distance, which a second touch
             // held with it has to agree with exactly (where a corner straight below a pivot is held,
@@ -721,7 +753,7 @@ impl Here<'_> {
             return no("the trial's solve moves the parts where they stand");
         }
         let design = t.doc.clone();
-        let holding: Holding = (holds.iter().map(|h| (h.pair.clone(), h.key)).collect(), band);
+        let holding: Holding = (holds.iter().map(|h| (h.pair.clone(), h.key, h.ends)).collect(), band);
         // A drive takes from what is left of the frame's checks: one not driven again would leave the
         // next more of them.
         if let Some(beat) = beat
@@ -769,11 +801,14 @@ impl Here<'_> {
             Err(e) => return no(&format!("the drive: {e}")),
         };
         let off = driven.off.get();
-        // Where it ended: nothing passes into anything, and the touches are as held.
+        // Where it ended: nothing passes into anything, and the touches are as held, the ends of their
+        // features taken on by the tolerance (a touch held where a round runs smoothly into a flat
+        // side may end a hair past the round's end, no nearer than held).
+        let ended = holds_of(holds.iter().cloned().map(|h| Hold { ends: tol, ..h }).collect());
         let mut check = ContactGeometry::new(&t).ok()?;
         if !check.overlaps(&t, &mut Spent::default(), true).ok()?.is_empty()
-            || !driven.attach(&mut check)
-            || driven.state(&check.frames(&t).ok()?) != State::On
+            || !ended.attach(&mut check)
+            || ended.state(&check.frames(&t).ok()?) != State::On
         {
             return no("where it ended, parts pass into each other or a touch is not as held");
         }

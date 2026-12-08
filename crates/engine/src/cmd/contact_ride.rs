@@ -30,6 +30,8 @@ use super::contact_curves::{
     Advanced, Clip, Coord, Curve, Dir, End, Extended, Fix, Ground, Kind, NoSettle, Rig, Slope, TARGET_BANDS, Uncovered, Watched, Where, fingerprint,
     free_values, limits_of, state_of,
 };
+use solidcraft_kernel::api::record::Vec3;
+
 use super::contact_sweep::{ContactGeometry, Spent};
 use crate::Session;
 use crate::schema::joints::{ContactStop, HeldTouch, SlideReport};
@@ -81,6 +83,15 @@ const SCAN_STEPS: usize = 40;
 /// How far (mm) two bodies may move against each other on a stretch and still be taken as not moved:
 /// a thousandth of the touch band of a part a millimetre across, far above the rounding of a placement.
 const STILL: f64 = 1e-9;
+/// Where both values move the point: a step short of the target that takes the point less than this
+/// part of the pointer's move since the last step along that move (standing still, creeping, or
+/// going back) has been left behind by it, and goes with the pointer instead where that takes the
+/// point further along the move by at least [`FOLLOWS`] of it.
+const KEEPS: f64 = 0.25;
+const FOLLOWS: f64 = 0.25;
+/// A pointer's move that takes it nearer the point than it was by more than this part of the move
+/// comes back towards the point: the step does not follow that move.
+const TOWARDS: f64 = 0.5;
 
 /// Whether a reach that slides follows stored curves (`SOLIDCRAFT_CONTACT_CURVES=0` turns it off).
 pub(crate) fn curves_on() -> bool {
@@ -138,6 +149,9 @@ pub(crate) struct Riding {
     /// Which of the two values move the point of an occurrence (by its path), and where both do,
     /// whether another free value of the design moves it too.
     grab: Option<(u64, Vec<u64>, [bool; 2], bool)>,
+    /// The point (in its part) and the target of the last step that rode: how far the pointer moved
+    /// since.
+    last: Option<(Vec3, Vec3)>,
 }
 
 /// What a step that followed a curve did.
@@ -481,6 +495,7 @@ pub(crate) fn join(
         watches,
         candidates,
         grab: Some((asked.occurrence, asked.path.clone(), grab, others)),
+        last: None,
     });
     let done = step(s, asked, plain, rd, curve, budget);
     keep_measures(&mut store, done.as_ref());
@@ -675,118 +690,62 @@ fn step(
     if both {
         rig.set_extra(extra.clone());
     }
-    let mut w = rd.at;
-    let mut ending = Ending::There;
-    let mut stuck = false;
     let single = if movers[0] { 0 } else { 1 };
-    match knot_of(curve, w) {
-        // Away to the clear side: it leaves the curve.
-        None => {
-            let side = curve.clear_side(w)?;
-            if side[0] * (want[0] - v0[0]) + side[1] * (want[1] - v0[1]) > LEAVE_BANDS * band {
-                return no("it moves away from the touch");
-            }
-        }
-        // Standing at a knot: whichever piece the state names, both are tried.
-        Some(h) => {
-            let sides = knot_sides(curve, h);
-            let lim = shifted(&limits, turns(curve, w, v0)?);
-            let rig = &mut rig;
-            let goes = |p: Where, d: Dir| -> Option<bool> {
-                if both {
-                    nearer(curve, rig, asked, &lim, turns(curve, p, v0)?, p, d)
-                } else {
-                    Some(curve.tangent(p)?[single] * d.sign() * (want[single] - v0[single]) > 0.0)
-                }
-            };
-            match decide(curve, &sides, want, v0, band, goes)? {
-                AtKnot::Leave => return no("it moves away from the touch (at a knot)"),
-                AtKnot::Go(p) => w = p,
-                AtKnot::Stuck => {
-                    stuck = true;
-                    if sides.len() == 2 && smooth(curve, sides[0].0, sides[1].0) == Some(false) {
-                        ending = Ending::Corner;
-                    }
-                }
-            }
-        }
-    }
     let mut leader = single;
     let target0 = want[leader];
-    let mut at = v0;
-    let mut shift = turns(curve, w, v0)?;
-    let mut dir = Dir::Forward;
-    let mut pieces: Vec<(u32, Option<Vec<Mat>>)> = vec![(curve.node(w.seg)?.piece, None)];
-    let mut builds = 0;
-    let mut crossed: Option<Dir> = None;
-    let mut limited: Option<usize> = None;
-    let mut frames_at = rd.geometry.frames(s).ok()?;
-    // Where both values move the point: piece by piece, the place along the curve nearest the target.
-    for _ in 0..if stuck || !both { 0 } else { PIECES } {
-        let lim = shifted(&limits, shift);
-        let from = (w, at);
-        let found = nearest(curve, &mut rig, asked, &lim, shift, w, &extra, &mut builds, budget)?;
-        dir = if found.by >= 0.0 { Dir::Forward } else { Dir::Back };
-        let next = [found.adv.at[0] + shift[0], found.adv.at[1] + shift[1]];
-        // The way there, against the other pairs.
-        let along = |t: f64| curve.walk(from.0, t, &[None, None]).map(|(a, _)| [a.at[0] + shift[0], a.at[1] + shift[1]]);
-        let turn = path_turn(curve, &along, found.by)?;
-        let (way, frames) = match check_way(&mut rig, curve, &mut rd, &along, None, Some(turn), (0.0, from.1), (found.by, next), &frames_at) {
-            Some(x) => x,
-            None => return no("the way can't be proved clear of the other pairs"),
-        };
-        frames_at = frames;
-        if let Way::Stop(t, k) = way {
-            // Short of it, where the second touch is met.
-            let (short, _) = curve.walk(from.0, t, &lim)?;
-            w = short.to;
-            at = [short.at[0] + shift[0], short.at[1] + shift[1]];
-            ending = Ending::Second(k);
-            break;
-        }
-        w = found.adv.to;
-        at = next;
-        shift = turns(curve, w, at)?;
-        match found.adv.clip {
-            None => break,
-            Some(Clip::Limit(c)) => {
-                limited = Some(c);
-                ending = Ending::Limit(c);
-                break;
+    let frames0 = rd.geometry.frames(s).ok()?;
+    let went = if both {
+        let way = Ways { limits: &limits, extra: &extra, want, v0, band };
+        let went = along_both(curve, &mut rig, &mut rd, asked, &way, frames0.clone(), budget)?;
+        // Short of the target, and left behind by the pointer's move since the last step: the step
+        // follows that move instead where the touch lets it.
+        match follow(&mut rig, asked, rd.last, v0, &went) {
+            Some((to, kept, moved)) => {
+                let followed = along_both(curve, &mut rig, &mut rd, &to, &way, frames0, budget).filter(|f| f.ending != Ending::Leaves);
+                let went = match followed.map(|f| (kept_by(&mut rig, asked, v0, &f, moved), f)) {
+                    Some((Some(k), f)) if k - kept >= FOLLOWS * moved.len() => f,
+                    _ => went,
+                };
+                rig.place(&went.at);
+                went
             }
-            Some(Clip::Knot) => {
-                if past_knot(curve, w, dir).is_none() {
-                    rig.set_extra(Vec::new());
-                    build(curve, &mut rig, &lim, dir, BUILD, budget);
-                    rig.set_extra(extra.clone());
+            None => went,
+        }
+    } else {
+        let mut w = rd.at;
+        let mut ending = Ending::There;
+        let mut stuck = false;
+        match knot_of(curve, w) {
+            // Away to the clear side: it leaves the curve.
+            None => {
+                let side = curve.clear_side(w)?;
+                if side[0] * (want[0] - v0[0]) + side[1] * (want[1] - v0[1]) > LEAVE_BANDS * band {
+                    return no("it moves away from the touch");
                 }
-                let Some(past) = past_knot(curve, w, dir) else { return no("a knot at the end of what is built") };
-                // On along the next piece where the curve runs on smoothly; at a corner, the move to the
-                // clear side of the piece beyond ends the touch there; else on along it where that brings
-                // the point nearer, else nothing is left free.
-                if !smooth(curve, w, past)? {
-                    let rig = &mut rig;
-                    let goes = |p: Where, d: Dir| nearer(curve, rig, asked, &lim, shift, p, d);
-                    match decide(curve, &[(past, dir)], want, at, band, goes)? {
-                        AtKnot::Leave => {
-                            ending = Ending::Leaves;
-                            break;
-                        }
-                        AtKnot::Stuck => {
+            }
+            // Standing at a knot: whichever piece the state names, both are tried.
+            Some(h) => {
+                let sides = knot_sides(curve, h);
+                let goes = |p: Where, d: Dir| -> Option<bool> { Some(curve.tangent(p)?[single] * d.sign() * (want[single] - v0[single]) > 0.0) };
+                match decide(curve, &sides, want, v0, band, goes)? {
+                    AtKnot::Leave => return no("it moves away from the touch (at a knot)"),
+                    AtKnot::Go(p) => w = p,
+                    AtKnot::Stuck => {
+                        stuck = true;
+                        if sides.len() == 2 && smooth(curve, sides[0].0, sides[1].0) == Some(false) {
                             ending = Ending::Corner;
-                            break;
                         }
-                        AtKnot::Go(..) => {}
                     }
                 }
-                pieces.push((curve.node(if dir == Dir::Forward { past.seg } else { past.seg + 1 })?.piece, Some(frames_at.clone())));
-                w = past;
-                at = curve.point(w).map(|x| [x[0] + shift[0], x[1] + shift[1]])?;
             }
-            Some(Clip::End) => return no(&format!("the curve is built no further ({builds} builds, {} placements left)", budget.0)),
-            Some(Clip::Fold) | Some(Clip::NotOnCurve) => return no("off the curve"),
         }
-    }
+        let shift = turns(curve, w, v0)?;
+        let pieces = vec![(curve.node(w.seg)?.piece, None)];
+        Went { w, at: v0, shift, ending, stuck, dir: Dir::Forward, limited: None, pieces, frames_at: frames0 }
+    };
+    let Went { mut w, mut at, mut shift, mut ending, stuck, mut dir, mut limited, mut pieces, mut frames_at } = went;
+    let mut builds = 0;
+    let mut crossed: Option<Dir> = None;
     if both {
         leader = lead(curve, w)?;
     }
@@ -911,6 +870,7 @@ fn step(
     // Where it ends, for the next step; and the curve built on ahead of it, with what is left to build.
     rd.at = there;
     rd.values = values_of(s, &coords).unwrap_or(end);
+    rd.last = Some((asked.point, asked.to));
     rig.set_extra(Vec::new());
     if ahead(curve, rd.at, dir, AHEAD) < AHEAD
         && let Some(t) = turns(curve, rd.at, rd.values)
@@ -919,6 +879,197 @@ fn step(
         build(curve, &mut rig, &lim, dir, BUILD, budget);
     }
     Some((rode, rd))
+}
+
+/// Where a step got along the curve before it is settled onto the touch: the place, the turns to add
+/// to the curve's values there, how it ended, whether it stood still at a knot, the way it last went,
+/// the value at a limit, the pieces it went along (with the frames where each was left) and the
+/// frames where it ends.
+struct Went {
+    w: Where,
+    at: [f64; 2],
+    shift: [f64; 2],
+    ending: Ending,
+    stuck: bool,
+    dir: Dir,
+    limited: Option<usize>,
+    pieces: Vec<(u32, Option<Vec<Mat>>)>,
+    frames_at: Vec<Mat>,
+}
+
+/// What a step where both values move the point goes by, whatever it goes toward: the design's
+/// limits of the two, the other values the reach moves, the two values the plain reach takes (which
+/// side of the touch it moves to), where the step starts, and the touch band.
+struct Ways<'a> {
+    limits: &'a [Option<(f64, f64)>; 2],
+    extra: &'a [(u64, Vec<f64>)],
+    want: [f64; 2],
+    v0: [f64; 2],
+    band: f64,
+}
+
+/// Where both values move the point: from where the step starts (`rd.at`), piece by piece, the place
+/// along the curve nearest `asked`'s target (at a knot it stands at, on along the piece that brings
+/// the point nearer). `None` where it can't be followed.
+fn along_both(
+    curve: &mut Curve,
+    rig: &mut Rig,
+    rd: &mut Riding,
+    asked: &joints::Reach,
+    way: &Ways,
+    frames0: Vec<Mat>,
+    budget: &mut Budget,
+) -> Option<Went> {
+    let Ways { limits, extra, want, v0, band } = *way;
+    let mut w = rd.at;
+    let mut ending = Ending::There;
+    let mut stuck = false;
+    match knot_of(curve, w) {
+        // Away to the clear side: it leaves the curve.
+        None => {
+            let side = curve.clear_side(w)?;
+            if side[0] * (want[0] - v0[0]) + side[1] * (want[1] - v0[1]) > LEAVE_BANDS * band {
+                return no("it moves away from the touch");
+            }
+        }
+        // Standing at a knot: whichever piece the state names, both are tried.
+        Some(h) => {
+            let sides = knot_sides(curve, h);
+            let lim = shifted(limits, turns(curve, w, v0)?);
+            let goes = |p: Where, d: Dir| -> Option<bool> { nearer(curve, rig, asked, &lim, turns(curve, p, v0)?, p, d) };
+            match decide(curve, &sides, want, v0, band, goes)? {
+                AtKnot::Leave => return no("it moves away from the touch (at a knot)"),
+                AtKnot::Go(p) => w = p,
+                AtKnot::Stuck => {
+                    stuck = true;
+                    if sides.len() == 2 && smooth(curve, sides[0].0, sides[1].0) == Some(false) {
+                        ending = Ending::Corner;
+                    }
+                }
+            }
+        }
+    }
+    let mut at = v0;
+    let mut shift = turns(curve, w, v0)?;
+    let mut dir = Dir::Forward;
+    let mut pieces: Vec<(u32, Option<Vec<Mat>>)> = vec![(curve.node(w.seg)?.piece, None)];
+    let mut builds = 0;
+    let mut limited: Option<usize> = None;
+    let mut frames_at = frames0;
+    // Piece by piece, the place along the curve nearest the target.
+    for _ in 0..if stuck { 0 } else { PIECES } {
+        let lim = shifted(limits, shift);
+        let from = (w, at);
+        let found = nearest(curve, rig, asked, &lim, shift, w, extra, &mut builds, budget)?;
+        dir = if found.by >= 0.0 { Dir::Forward } else { Dir::Back };
+        let next = [found.adv.at[0] + shift[0], found.adv.at[1] + shift[1]];
+        // The way there, against the other pairs.
+        let along = |t: f64| curve.walk(from.0, t, &[None, None]).map(|(a, _)| [a.at[0] + shift[0], a.at[1] + shift[1]]);
+        let turn = path_turn(curve, &along, found.by)?;
+        let (way, frames) = match check_way(rig, curve, rd, &along, None, Some(turn), (0.0, from.1), (found.by, next), &frames_at) {
+            Some(x) => x,
+            None => return no("the way can't be proved clear of the other pairs"),
+        };
+        frames_at = frames;
+        if let Way::Stop(t, k) = way {
+            // Short of it, where the second touch is met.
+            let (short, _) = curve.walk(from.0, t, &lim)?;
+            w = short.to;
+            at = [short.at[0] + shift[0], short.at[1] + shift[1]];
+            ending = Ending::Second(k);
+            break;
+        }
+        w = found.adv.to;
+        at = next;
+        shift = turns(curve, w, at)?;
+        match found.adv.clip {
+            None => break,
+            Some(Clip::Limit(c)) => {
+                limited = Some(c);
+                ending = Ending::Limit(c);
+                break;
+            }
+            Some(Clip::Knot) => {
+                if past_knot(curve, w, dir).is_none() {
+                    rig.set_extra(Vec::new());
+                    build(curve, rig, &lim, dir, BUILD, budget);
+                    rig.set_extra(extra.to_vec());
+                }
+                let Some(past) = past_knot(curve, w, dir) else { return no("a knot at the end of what is built") };
+                // On along the next piece where the curve runs on smoothly; at a corner, the move to the
+                // clear side of the piece beyond ends the touch there; else on along it where that brings
+                // the point nearer, else nothing is left free.
+                if !smooth(curve, w, past)? {
+                    let goes = |p: Where, d: Dir| nearer(curve, rig, asked, &lim, shift, p, d);
+                    match decide(curve, &[(past, dir)], want, at, band, goes)? {
+                        AtKnot::Leave => {
+                            ending = Ending::Leaves;
+                            break;
+                        }
+                        AtKnot::Stuck => {
+                            ending = Ending::Corner;
+                            break;
+                        }
+                        AtKnot::Go(..) => {}
+                    }
+                }
+                pieces.push((curve.node(if dir == Dir::Forward { past.seg } else { past.seg + 1 })?.piece, Some(frames_at.clone())));
+                w = past;
+                at = curve.point(w).map(|x| [x[0] + shift[0], x[1] + shift[1]])?;
+            }
+            Some(Clip::End) => return no(&format!("the curve is built no further ({builds} builds, {} placements left)", budget.0)),
+            Some(Clip::Fold) | Some(Clip::NotOnCurve) => return no("off the curve"),
+        }
+    }
+    Some(Went { w, at, shift, ending, stuck, dir, limited, pieces, frames_at })
+}
+
+/// Where both values move the point and the step went (`went`) short of the target, at a knot it
+/// can't leave or where the miss is least along the touch: whether the pointer has left it behind.
+/// The pointer moved from `last` (the point and target of the step before, which rode this curve)
+/// by at least a hair, and the step took the point less than [`KEEPS`] of that move along it: the
+/// reach toward where the point would be had it gone with the pointer (its place at the step's start
+/// plus the pointer's move), and how far along the pointer's move the step took it. `None` else.
+fn follow(rig: &mut Rig, asked: &joints::Reach, last: Option<(Vec3, Vec3)>, v0: [f64; 2], went: &Went) -> Option<(joints::Reach, f64, Vec3)> {
+    let (point, to) = last?;
+    // The same point held (to its rounding: a drag gives it anew each frame, from where it is now).
+    if point.dist(asked.point) > joints::REACH_TOL || !matches!(went.ending, Ending::There | Ending::Corner) {
+        return None;
+    }
+    let moved = asked.to - to;
+    let len = moved.len();
+    if !(len > joints::REACH_TOL) {
+        return None;
+    }
+    if !rig.place(&went.at) || point_of(rig, asked)?.dist(asked.to) <= joints::REACH_TOL {
+        return None;
+    }
+    let kept = kept_by(rig, asked, v0, went, moved)?;
+    if kept >= KEEPS * len {
+        return None;
+    }
+    rig.place(&v0);
+    let from = point_of(rig, asked)?;
+    // Not where the pointer comes back towards the point: it is waited for.
+    if to.dist(from) - asked.to.dist(from) > TOWARDS * len {
+        rig.place(&went.at);
+        return None;
+    }
+    Some((joints::Reach { to: from + moved, ..asked.clone() }, kept, moved))
+}
+
+/// How far (mm) the step `went` took the point along the pointer's move `moved`, from where it was at
+/// the step's start (`v0`).
+fn kept_by(rig: &mut Rig, asked: &joints::Reach, v0: [f64; 2], went: &Went, moved: Vec3) -> Option<f64> {
+    if !rig.place(&v0) {
+        return None;
+    }
+    let from = point_of(rig, asked)?;
+    if !rig.place(&went.at) {
+        return None;
+    }
+    let to = point_of(rig, asked)?;
+    Some((to - from).dot(moved) / moved.len())
 }
 
 /// A look along the curve where both values move the point: how far it went in the curve's measure

@@ -827,3 +827,92 @@ fn a_join_refused_where_a_drag_stays_stopped_is_worked_out_once_and_refused_agai
         assert_eq!(Some(&all_values(&s)), first.as_ref().map(|f| &f.1), "{k}");
     }
 }
+
+/// A two-bar arm and a block: an arm A1 on a hinge at the origin (x -6..56, z 0..5), an arm A2 on a
+/// hinge on A1 at (50, 0) (x 44..96, y -5..5, z 5.5..10.5, rounds r 5 at both ends), and a grounded
+/// block whose face y 45 runs right from its corner (40, 45), A2 and the block a contact set. Bent as
+/// built at 30 and -60 degrees.
+fn arm_and_block() -> Session {
+    let mut s = Session::default();
+    let mut r = |cmd: &str, p: Value| {
+        run(&mut s, cmd, p);
+    };
+    let solid = |corner: [f64; 3], size: [f64; 3], body: &str| json!({"corner": corner, "length": size[0], "width": size[1], "height": size[2], "operation": "new", "body_name": body});
+    for (name, p) in [
+        ("Base", solid([-20.0, -70.0, -6.0], [170.0, 140.0, 5.0], "BaseB")),
+        ("Block", solid([40.0, 45.0, -1.0], [90.0, 12.0, 11.5], "BlockB")),
+        ("A1", solid([-6.0, -6.0, 0.0], [62.0, 12.0, 5.0], "A1B")),
+        ("A2", solid([44.0, -5.0, 5.5], [52.0, 10.0, 5.0], "A2B")),
+    ] {
+        r("component.create", json!({"name": name}));
+        r("solid.box", p);
+        if name == "A2" {
+            for x in [44, 96] {
+                r(
+                    "solid.cylinder",
+                    json!({"base": [x, 0, 5.5], "axis": [0, 0, 1], "radius": 5, "height": 5, "operation": "join", "targets": ["A2B"]}),
+                );
+            }
+        }
+        r("component.activate", json!({"component": 0}));
+    }
+    r("occurrence.ground", json!({"occurrence": "Base:1", "grounded": true}));
+    r("occurrence.ground", json!({"occurrence": "Block:1", "grounded": true}));
+    let hinge = |a: &str, b: &str, x: f64, name: &str| json!({"type": "revolute", "a": a, "b": b, "at": {"occurrence": a, "point": [x, 0, 0], "z": [0, 0, 1]}, "name": name});
+    r("joint.as_built", hinge("Base", "A1", 0.0, "H1"));
+    r("joint.as_built", hinge("A1", "A2", 50.0, "H2"));
+    r("joint.drive", json!({"joint": "H1", "value": 30}));
+    r("joint.drive", json!({"joint": "H2", "value": -60}));
+    r("contact.create", json!({"occurrences": ["A2", "Block"], "name": "AB"}));
+    r("contact.enable_sets", json!({"enabled": true}));
+    s
+}
+
+#[test]
+fn a_ride_goes_on_with_the_pointer_where_the_arm_comes_to_lie_flat_on_the_block() {
+    // A continuous drag of A2's point 20 along from its hinge, up to the block a millimetre a step: A2's
+    // tip round rides the face until A2 lies flat on it (the point at (50, 40)), then the pointer goes
+    // on left above the face. There the touch is the block's corner on A2's side, and the point goes
+    // down and left as A2 turns about it: with the pointer, a step at a time, never much further than
+    // the pointer went.
+    let mut s = arm_and_block();
+    clear(&mut s);
+    let start = place(&s, "A2", Vec3::new(70.0, 0.0, 8.0));
+    let mut path: Vec<(f64, f64)> =
+        (1..=32).map(|k| f64::from(k) / 32.0).map(|f| (start.x + (52.0 - start.x) * f, start.y + (46.0 - start.y) * f)).collect();
+    path.extend((1..=10).map(|k| (52.0 - f64::from(k), 46.0)));
+    let point = |r: &Value| r["point"].as_array().map(|p| p.iter().filter_map(Value::as_f64).collect::<Vec<_>>()).unwrap_or_default();
+    let (mut last, mut pointer) = (vec![start.x, start.y, start.z], (start.x, start.y));
+    let mut turned = false;
+    counts::curves(true);
+    for to in path {
+        // The point given anew each frame from where it is now, as a drag does.
+        let at = place(&s, "A2", Vec3::new(70.0, 0.0, 8.0));
+        let r = run(
+            &mut s,
+            "joint.reach",
+            json!({"occurrence": "A2", "at": [at.x, at.y, at.z], "point": [to.0, to.1, 8.0], "slide": true, "continuous": true}),
+        );
+        clear(&mut s);
+        let p = point(&r);
+        assert_eq!(p.len(), 3, "{r}");
+        let (moved, went) = ((p[0] - last[0]).det_hypot(p[1] - last[1]).det_hypot(p[2] - last[2]), (to.0 - pointer.0).det_hypot(to.1 - pointer.1));
+        assert!(
+            moved <= 1.6 * went + 1e-6,
+            "{to:?}: the point moved {moved} mm, the pointer {went}
+{r}"
+        );
+        // Left of where A2 lies flat, a step that stood still would leave the pointer behind.
+        if to.1 == 46.0 && to.0 <= 51.0 {
+            assert!(followed(&r), "{to:?}: {r}");
+            assert!(
+                p[0] < last[0] - 0.25 * went,
+                "{to:?}: the point went from {last:?} to {p:?}
+{r}"
+            );
+            turned |= value(&mut s, "H1") + value(&mut s, "H2") < -5.0;
+        }
+        (last, pointer) = (p, to);
+    }
+    assert!(turned, "A2 never turned about the block's corner");
+}

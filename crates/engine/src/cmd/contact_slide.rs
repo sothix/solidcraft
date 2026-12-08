@@ -445,6 +445,11 @@ fn touches_held(s: &Session, geometry: &ContactGeometry, frames: &[Mat], stop: &
         let ((first, a), (second, b)) = (name(pair.0)?, name(pair.1)?);
         for touch in &touches {
             let hold = Hold::of(touch, (first.clone(), second.clone()), (&a, &b));
+            // A straight piece on a straight piece touches where an end of one is: the corner there,
+            // or the round it runs into, is a touch of its own, which is held.
+            if hold.is_none() && matches!((touch.a.shape, touch.b.shape), (Shape::Edge { .. }, Shape::Edge { .. })) {
+                continue;
+            }
             let same = |at: &(Vec3, Vec3)| at.0.dist(touch.at.0) <= ONE_PLACE && at.1.dist(touch.at.1) <= ONE_PLACE;
             match groups.iter_mut().find(|(at, _)| at.iter().any(same)) {
                 Some((at, holds)) => {

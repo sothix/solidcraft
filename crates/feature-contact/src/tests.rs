@@ -940,6 +940,29 @@ fn touches_of_a_part_lying_on_another_are_its_caps() {
     assert!((gap - G).abs() < 1e-9 && t.len() == 1 && t[0].a.shape == Shape::Cap && t[0].b.shape == Shape::Cap, "{t:?}");
 }
 
+/// Plates level with each other, one flat against the side of the other: they touch along their
+/// outlines, never by their caps (a point of one on the other's outline is not one lying over the
+/// other), and a corner of each is on the other's side, which a slide can hold.
+#[test]
+fn touches_of_plates_flat_against_each_other_are_corners_on_sides() {
+    let corner_on_edge =
+        |t: &Touch| matches!((t.a.shape, t.b.shape), (Shape::Edge { .. }, Shape::Corner { .. }) | (Shape::Corner { .. }, Shape::Edge { .. }));
+    // A square under the middle of a bar's lower edge, G off it and on it.
+    let bar = plate(rect(0.0, 0.0, 10.0, 4.0), Vec::new(), 0.0, 1.0);
+    for gap in [G, 0.0] {
+        let (square, at) = square_at(Vec3::new(3.0, -2.0 - gap, 0.0), 0.0);
+        let (_, t) = touches_of(&bar, &IDENTITY, &square, &at);
+        assert!(!t.is_empty() && t.iter().all(|t| t.a.shape != Shape::Cap && t.b.shape != Shape::Cap), "gap {gap}: {t:?}");
+        assert!(t.iter().any(corner_on_edge), "gap {gap}: {t:?}");
+    }
+    // A square face to face with the end of a bar as wide as it, their sides on the same lines: corner
+    // on corner, and a corner of each on the other's end.
+    let bar = plate(rect(0.0, 0.0, 10.0, 2.0), Vec::new(), 0.0, 1.0);
+    let (square, at) = square_at(Vec3::new(10.0 + G, 0.0, 0.0), 0.0);
+    let (_, t) = touches_of(&bar, &IDENTITY, &square, &at);
+    assert!(t.iter().any(corner_on_edge), "{t:?}");
+}
+
 /// At placements all round a notched part with a hole, of a disc and of a square, level with it and
 /// above it: the touches agree with the gap.
 #[test]

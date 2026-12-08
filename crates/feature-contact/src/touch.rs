@@ -116,8 +116,10 @@ impl FlatPair<'_> {
             if !(down.abs() <= within) {
                 continue;
             }
-            // One over the other: [`FlatPair::gap`] measures between the caps alone.
-            if one_in_other(a, b) {
+            // One over the other: [`FlatPair::gap`] measures between the caps alone. (Layers level
+            // with each other that are clear and still have a point of one in the other only touch
+            // along their outlines: a part lying flat against the side of another.)
+            if over_each_other(a, b) {
                 if let Some(p) = within_other(a, b) {
                     let gap = Vec2::new(0.0, down).len();
                     let touch = self.touch(layers, gap, (Shape::Cap, Shape::Cap), (p, p));
@@ -136,8 +138,19 @@ impl FlatPair<'_> {
                         if gap > within {
                             continue;
                         }
-                        for (pa, sa) in features(a, i, p) {
-                            for (pb, sb) in features(b, j, q) {
+                        let (mut fa, mut fb) = (features(a, i, p), features(b, j, q));
+                        // Two straight pieces lying along each other (faces flat against each
+                        // other): where an end of one is at an end of the other, the corner of each
+                        // is on the straight piece of the other too, which a slide can hold.
+                        if parallel_lines(s, t) {
+                            for (f, layer, k) in [(&mut fa, a, i), (&mut fb, b, j)] {
+                                if !f.iter().any(|(piece, _)| matches!(piece, Piece::Along(_))) {
+                                    f.push(along(layer, k));
+                                }
+                            }
+                        }
+                        for &(pa, sa) in &fa {
+                            for &(pb, sb) in &fb {
                                 let touch = self.touch(layers, gap, (sa, sb), (p, q));
                                 let key = TouchKey { along: self.along, layers, a: pa, b: pb };
                                 keep((layers, pa, pb), Touch { key, ..touch });
@@ -199,7 +212,7 @@ impl FlatPair<'_> {
     /// The gap between two layers of the pair with `held` left out ([`FlatPair::gap_leaving_out`]).
     fn layer_gap(&self, layers: (usize, usize), a: &Layer, b: &Layer, held: &[TouchKey], around: f64) -> f64 {
         let here: Vec<&TouchKey> = held.iter().filter(|k| k.along == self.along && k.layers == layers && k.a != Piece::Cap).collect();
-        if here.is_empty() || one_in_other(a, b) {
+        if here.is_empty() || over_each_other(a, b) {
             return gap(a, b);
         }
         // Where each held touch is now: the nearest points of its pieces.
@@ -285,6 +298,30 @@ impl FlatPair<'_> {
             Shape::Corner { at, turn } => Shape::Corner { at: back(at), turn },
             Shape::Cap => Shape::Cap,
         }
+    }
+}
+
+/// Whether one of two layers lies over the other ([`one_in_other`]), and not beside it: layers level
+/// with each other with a point of one in the other, where they are clear, only touch along their
+/// outlines (the point is on the boundary of the other).
+fn over_each_other(a: &Layer, b: &Layer) -> bool {
+    thickness(a, b) <= DEPTH && one_in_other(a, b)
+}
+
+/// Whether two segments are straight and lie along each other, side by side: parallel, with spans
+/// that overlap along them by more than [`SAME_GAP`]. (Two pieces on one line that meet end to end
+/// touch only at their ends, not along a side.)
+fn parallel_lines(s: &Seg2, t: &Seg2) -> bool {
+    match (s, t) {
+        (Seg2::Line { .. }, Seg2::Line { .. }) => match ((s.end() - s.start()).normalized(), (t.end() - t.start()).normalized()) {
+            (Some(u), Some(w)) if u.cross(w).abs() <= SMOOTH => {
+                let along = |p: Vec2| (p - s.start()).dot(u);
+                let (lo, hi) = (along(t.start()).min(along(t.end())), along(t.start()).max(along(t.end())));
+                hi.min(along(s.end())) - lo.max(0.0) > SAME_GAP
+            }
+            _ => false,
+        },
+        _ => false,
     }
 }
 

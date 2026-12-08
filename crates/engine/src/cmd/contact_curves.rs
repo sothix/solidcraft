@@ -1891,6 +1891,23 @@ pub(crate) struct ContactCurves {
     /// What moves each pair of bodies of the contact sets, by the design's fingerprint and the values
     /// asked ([`watched_in`]).
     watched: VecDeque<(u64, Vec<Coord>, Vec<Watched>)>,
+    /// Counts every change that can change what a stop joins: an entry made, dropped or handed out to
+    /// be changed ([`ContactCurves::entry_mut`]), what moves the pairs of a design measured.
+    changes: u64,
+    /// The last join refused where the drive stopped off the curve its stop finds ([`Refused`]). One
+    /// is all that can hold: working out another join hands an entry out, which counts as a change.
+    refused: Option<Refused>,
+}
+
+/// A join refused for where a drive stopped: off the curve it finds there, nothing built. All it was
+/// worked out from: the design ([`fingerprint`] and [`state_of`]), the two parts the stop names, and
+/// the store ([`ContactCurves::changes`] once the join was done); and the entry it found.
+struct Refused {
+    fingerprint: u64,
+    state: String,
+    names: (String, String),
+    entry: usize,
+    changes: u64,
 }
 
 /// Most stops [`ContactCurves`] remembers declining, and most designs it remembers what moves their
@@ -1934,7 +1951,37 @@ impl ContactCurves {
             self.watched.pop_front();
         }
         self.watched.push_back((fingerprint, candidates.to_vec(), w.clone()));
+        self.changes += 1;
         w
+    }
+
+    /// Whether a join of a stop on `names` (as the stop names them) in the design `fingerprint`,
+    /// `state` ([`state_of`]) was refused before with the store as it is now ([`ContactCurves::refuse`]):
+    /// the same join would be refused again, all it is worked out from being the same. Where it was,
+    /// the entry it found is used as that join uses it, so the store is left as the join leaves it.
+    pub(super) fn refused(&mut self, fingerprint: u64, state: &str, names: (&str, &str)) -> bool {
+        let changes = self.changes;
+        let same =
+            |r: &&Refused| r.changes == changes && r.fingerprint == fingerprint && r.names.0 == names.0 && r.names.1 == names.1 && r.state == state;
+        let Some(entry) = self.refused.as_ref().filter(same).map(|r| r.entry) else {
+            return false;
+        };
+        // As the join finds the entry (`find_or_start_in`) and takes it.
+        if self.touched(entry).is_err() || self.entry_mut(entry).is_none() {
+            return false;
+        }
+        if let Some(r) = &mut self.refused {
+            r.changes = self.changes;
+        }
+        true
+    }
+
+    /// Remembers that a join of a stop on `names` in the design `fingerprint`, `state` found `entry` and
+    /// was refused for where the drive stopped, nothing built (see [`ContactCurves::refused`]), in
+    /// place of the one remembered before.
+    pub(super) fn refuse(&mut self, fingerprint: u64, state: String, names: (&str, &str), entry: usize) {
+        let names = (names.0.to_string(), names.1.to_string());
+        self.refused = Some(Refused { fingerprint, state, names, entry, changes: self.changes });
     }
 
     /// Keeps where a ride measured the pairs of [`ContactCurves::watched`] last (`at`, in its order).
@@ -1954,6 +2001,7 @@ impl ContactCurves {
 
     pub(crate) fn entry_mut(&mut self, i: usize) -> Option<&mut Entry> {
         self.clock += 1;
+        self.changes += 1;
         let clock = self.clock;
         let e = self.entries.get_mut(i)?;
         e.used = clock;
@@ -1968,6 +2016,7 @@ impl ContactCurves {
     pub(crate) fn forget_stale(&mut self, fingerprint: u64) -> usize {
         let before = self.entries.len();
         self.entries.retain(|e| e.fingerprint == fingerprint);
+        self.changes += 1;
         before - self.entries.len()
     }
 
@@ -2022,6 +2071,7 @@ impl ContactCurves {
         };
         let reference = reference(s, &pair, &coords, None, all);
         self.clock += 1;
+        self.changes += 1;
         self.entries.push(Entry { id: self.clock, pair: key, coords, fingerprint, reference, kind, used: self.clock });
         self.keep_within(MAX_BYTES);
         Ok(self.entries.len() - 1)
@@ -2041,6 +2091,7 @@ impl ContactCurves {
                 break;
             };
             self.entries.remove(oldest);
+            self.changes += 1;
         }
     }
 
@@ -2083,6 +2134,13 @@ fn reference(s: &Session, pair: &Pair, coords: &[Coord], at: Option<&[f64]>, all
     }
     let pose = rig.relative(&rig.frames()?)?;
     Some(Reference { at, pose })
+}
+
+/// What [`fingerprint`] leaves out of the design, as text: every joint whole (values and limits
+/// with the rest) and every occurrence whole (where it stands too: a placement starts from there).
+/// With the fingerprint, all a stop's join is worked out from.
+pub(crate) fn state_of(s: &Session) -> String {
+    format!("{:?}{:?}", s.doc.assembly.joints, s.doc.occurrences)
 }
 
 /// What a curve is built from, but for joint values and limits: every joint (all but its values,

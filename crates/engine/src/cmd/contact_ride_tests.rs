@@ -566,6 +566,12 @@ fn values_a_loop_ties_are_left_out_and_the_ride_stops_where_the_tied_arm_meets_i
 /// is y 30 (z 4..8), F and the wall a contact set. The tip's centre is moved by both hinges. With
 /// `finger`, a finger L hinged on F at the tip (x 55..67, z 8..12): a third value that moves its end.
 fn elbow(finger: bool) -> Session {
+    elbow_with(finger, None)
+}
+
+/// The elbow probe ([`elbow`]), with `post` a grounded post whose face is x `post` (y 20..29.5, z
+/// 4..8, right of it), F and the post a contact set made before F and the wall's.
+fn elbow_with(finger: bool, post: Option<f64>) -> Session {
     let mut s = Session::default();
     let mut r = |cmd: &str, p: Value| {
         run(&mut s, cmd, p);
@@ -582,6 +588,9 @@ fn elbow(finger: bool) -> Session {
     if finger {
         parts.push(body("L", [55.0, -1.5, 8.0], [12.0, 3.0, 4.0], "LB"));
     }
+    if let Some(x) = post {
+        parts.push(body("Post", [x, 20.0, 4.0], [10.0, 9.5, 4.0], "PostB"));
+    }
     for (name, p) in parts {
         r("component.create", json!({"name": name}));
         r("solid.box", p);
@@ -597,6 +606,10 @@ fn elbow(finger: bool) -> Session {
     r("joint.as_built", hinge("U", "F", 30.0, "HF"));
     if finger {
         r("joint.as_built", hinge("F", "L", 55.0, "HL"));
+    }
+    if post.is_some() {
+        r("occurrence.ground", json!({"occurrence": "Post:1", "grounded": true}));
+        r("contact.create", json!({"occurrences": ["F", "Post"], "name": "FP"}));
     }
     r("contact.create", json!({"occurrences": ["F", "Wall"], "name": "FW"}));
     r("contact.enable_sets", json!({"enabled": true}));
@@ -772,4 +785,45 @@ fn a_ride_checks_a_pair_it_moves_whatever_the_class_taken_where_it_joined_says()
     assert_eq!(ons[1]["reached"], false);
     let gap = face_dist(value(&mut on, "HJ"), value(&mut on, "HH")) - RS;
     assert!(gap > 0.0 && gap < 1e-3, "{gap}");
+}
+
+/// Every joint's values, as the design has them.
+fn all_values(s: &Session) -> Vec<Vec<f64>> {
+    s.doc.assembly.joints.iter().map(|j| j.values.clone()).collect()
+}
+
+#[test]
+fn a_join_refused_where_a_drag_stays_stopped_is_worked_out_once_and_refused_again_the_same() {
+    // The elbow probe's tip held against the wall, a post a hair right of it. Pulled up and right, the
+    // drive stops where it stands, at rest on the wall, on the first pair it finds passing in: the tip
+    // and the post, a hair apart, off the curve of the two. The same pull again works the join out once
+    // more (the first built the curve), then no more: every step as the first, to the bit.
+    let mut s = elbow_with(false, Some(43.05));
+    let (hu, hf) = elbow_at((40.0, 26.8));
+    run(&mut s, "contact.enable_sets", json!({"enabled": false}));
+    run(&mut s, "joint.drive", json!({"joint": "HU", "value": hu}));
+    run(&mut s, "joint.drive", json!({"joint": "HF", "value": hf}));
+    run(&mut s, "contact.enable_sets", json!({"enabled": true}));
+    let at = place(&s, "F", Vec3::new(TIP.0, TIP.1, TIP.2));
+    let r = run(&mut s, "joint.reach", json!({"occurrence": "F", "at": [at.x, at.y, at.z], "point": [40.0, 45.0, at.z], "slide": false}));
+    assert_eq!(r["stopped_by_contact"]["a"], "Wall:1", "{r}");
+    counts::take_joins();
+    let mut first: Option<(Option<String>, Vec<Vec<f64>>)> = None;
+    for k in 0..6 {
+        let r = pull(&mut s, true, "F", TIP, (50.0, 45.0));
+        let joins = counts::take_joins();
+        let stop = &r["stopped_by_contact"];
+        assert_eq!((&stop["a"], stop["fraction"].as_f64(), &r["moved"]), (&json!("Post:1"), Some(0.0), &json!(false)), "{k}: {r}");
+        assert!(!followed(&r) && !riding(&s), "{k}: {r}");
+        let now = (serde_json::to_string(&r).ok(), all_values(&s));
+        assert_eq!(&now, first.get_or_insert_with(|| now.clone()), "{k}");
+        assert_eq!(joins, usize::from(k < 2), "{k}: {r}");
+    }
+    // A limit set on a hinge (which the fingerprint leaves out): worked out again once, the same.
+    run(&mut s, "joint.limits", json!({"joint": "HU", "min": -170, "max": 170}));
+    for k in 0..2 {
+        pull(&mut s, true, "F", TIP, (50.0, 45.0));
+        assert_eq!(counts::take_joins(), usize::from(k < 1), "{k}");
+        assert_eq!(Some(&all_values(&s)), first.as_ref().map(|f| &f.1), "{k}");
+    }
 }

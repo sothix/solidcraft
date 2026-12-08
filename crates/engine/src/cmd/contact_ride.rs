@@ -28,7 +28,7 @@ use solidcraft_geom::prelude::*;
 
 use super::contact_curves::{
     Advanced, Clip, Coord, Curve, Dir, End, Extended, Fix, Ground, Kind, NoSettle, Rig, Slope, TARGET_BANDS, Uncovered, Watched, Where, fingerprint,
-    free_values, limits_of,
+    free_values, limits_of, state_of,
 };
 use super::contact_sweep::{ContactGeometry, Spent};
 use crate::Session;
@@ -209,6 +209,8 @@ pub(crate) mod counts {
         static CHECKS: Cell<Option<usize>> = const { Cell::new(None) };
         /// Middles of stretches drives placed (and did not check).
         static MIDDLES: Cell<usize> = const { Cell::new(0) };
+        /// Joins of a curve worked out.
+        static JOINS: Cell<usize> = const { Cell::new(0) };
         /// Positions drives checked between a clear position and one found passing in.
         static NARROWED: Cell<usize> = const { Cell::new(0) };
     }
@@ -269,6 +271,15 @@ pub(crate) mod counts {
 
     pub(crate) fn drive() {
         DRIVES.with(|c| c.set(c.get() + 1));
+    }
+
+    pub(crate) fn joining() {
+        JOINS.with(|c| c.set(c.get() + 1));
+    }
+
+    /// Joins of a curve worked out (past what was declined or refused before) since the last call.
+    pub(crate) fn take_joins() -> usize {
+        JOINS.with(|c| c.replace(0))
     }
 
     pub(crate) fn rode(placements: usize) {
@@ -389,6 +400,13 @@ pub(crate) fn join(
     if store.declined(fp, key, None) || store.declined(fp, key, Some(grab_key)) {
         return no("declined before");
     }
+    // Refused before for where it stopped, all it is worked out from the same: refused again at once.
+    let state = state_of(s);
+    if store.refused(fp, &state, key) {
+        return no("where it stopped is not on the curve (as before)");
+    }
+    #[cfg(test)]
+    counts::joining();
     let candidates = free_values(s)?;
     let geometry = ContactGeometry::new(s).ok()?;
     // (A pair one value moves is refused before its stops are scanned for: a ride has no use for them.)
@@ -415,7 +433,8 @@ pub(crate) fn join(
     let ground = Ground::of(s);
     let mut rig = Rig::new_in(&ground, s, &curve.pair, &coords, Some(&geometry)).ok()?;
     let limits = limits_of(&s.doc, &coords);
-    if curve.segments() == 0 {
+    let built = curve.segments() > 0;
+    if !built {
         // Half of what may be built forward, the rest back.
         let p0 = rig.placements;
         build(curve, &mut rig, &limits, Dir::Forward, JOIN_NODES, &mut Budget(budget.0 / 2));
@@ -424,6 +443,12 @@ pub(crate) fn join(
     }
     let (at, off) = curve.locate(values)?;
     if off > JOIN_NEAR {
+        // Up to here, nothing but the design, the stop's two parts and the store was asked (not the
+        // reach, nor its building budget where nothing was built): kept, so that the same stop again,
+        // as a drag held there comes back to it, is refused without working it out.
+        if built {
+            store.refuse(fp, state, key, i);
+        }
         return no("where it stopped is not on the curve");
     }
     let gap = match rig.gap_at(&values) {

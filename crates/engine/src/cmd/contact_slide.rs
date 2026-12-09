@@ -13,7 +13,10 @@
 //! that goes otherwise gives the reach as it was without sliding.
 //!
 //! A part lying flat on another touches it in two places at once: a stop on a second place of a
-//! pair already held holds that place too. A touch only pushes: where the touches held leave
+//! pair already held holds that place too. Where both places are on one straight edge of the other
+//! part, the side between them is held on the edge as one touch: its distance and its direction kept,
+//! free to slide along the edge (a corner held alone straight below a pivot keeps its distance only
+//! to the square of the turn). A touch only pushes: where the touches held leave
 //! nothing that moves toward the target, or stop the reach short on their loops, the slide lets go
 //! of one of them (each tried in turn, the one that gets the point nearest kept) and goes on with the
 //! rest. A touch let go of is checked for contact again like any other place of the two parts:
@@ -148,6 +151,18 @@ struct Hold {
     /// drive that starts with the touch a hair past them.
     ends: f64,
     report: HeldTouch,
+    /// A side held on an edge: the second place of `by` on the same edge ([`line`]).
+    second: Option<Second>,
+}
+
+/// The second place of a side held on an edge: as [`Hold`] has its first.
+#[derive(Clone, Debug)]
+struct Second {
+    point: Vec3,
+    round: Option<Round>,
+    key: TouchKey,
+    distance: f64,
+    report: HeldTouch,
 }
 
 impl Hold {
@@ -192,14 +207,43 @@ impl Hold {
         };
         // The distance is taken when the hold starts (`drive`).
         let report = HeldTouch { a: on_name.to_string(), b: by_name.to_string(), on: on_kind.into(), by: by_kind.into(), distance: f64::NAN };
-        Some(Hold { on, by, pair, key: touch.key, along, point, round, distance: f64::NAN, fresh: false, ends: 0.0, report })
+        Some(Hold { on, by, pair, key: touch.key, along, point, round, distance: f64::NAN, fresh: false, ends: 0.0, report, second: None })
     }
 
     /// The distance of the point from the edge or the axis where `on` and `by` stand, and whether
     /// both points of the touch are on their features.
     fn measure(&self, on: &Mat, by: &Mat) -> Option<(f64, bool)> {
         let into_on = mat_mul(&mat_inverse(on)?, by);
-        let p = apply_point(&into_on, self.point);
+        let (distance, on_it) = self.measure_at(&into_on, self.point, self.round.as_ref())?;
+        match &self.second {
+            Some(second) => Some((distance, on_it && self.measure_at(&into_on, second.point, second.round.as_ref())?.1)),
+            None => Some((distance, on_it)),
+        }
+    }
+
+    /// The distance of a side's second place from the edge (none for a touch at one place).
+    fn second_distance(&self, on: &Mat, by: &Mat) -> Option<f64> {
+        let second = self.second.as_ref()?;
+        self.measure_at(&mat_mul(&mat_inverse(on)?, by), second.point, second.round.as_ref()).map(|m| m.0)
+    }
+
+    /// Takes the distances it holds where `on` and `by` stand.
+    fn take_distances(&mut self, on: &Mat, by: &Mat) -> Option<()> {
+        self.distance = self.measure(on, by)?.0;
+        self.report.distance = self.distance;
+        if self.second.is_some() {
+            let d = self.second_distance(on, by)?;
+            if let Some(second) = &mut self.second {
+                (second.distance, second.report.distance) = (d, d);
+            }
+        }
+        Some(())
+    }
+
+    /// [`Hold::measure`] of the centre or corner `point` (in `by`'s frame, its round `round`), `by`
+    /// placed in `on`'s frame by `into_on`.
+    fn measure_at(&self, into_on: &Mat, point: Vec3, round: Option<&Round>) -> Option<(f64, bool)> {
+        let p = apply_point(into_on, point);
         // The way from the point to where it touches, in `on`'s frame.
         let (distance, on_it, toward) = match self.along {
             Along::Edge { o, x, n, len } => {
@@ -214,8 +258,8 @@ impl Hold {
                 (across.len(), round.covers(u, self.ends), if concave { u } else { -u })
             }
         };
-        let by_it = match &self.round {
-            Some(round) => round.covers(apply_vector(&mat_inverse(&into_on)?, toward), self.ends),
+        let by_it = match round {
+            Some(round) => round.covers(apply_vector(&mat_inverse(into_on)?, toward), self.ends),
             None => true,
         };
         Some((distance, on_it && by_it))
@@ -231,8 +275,12 @@ impl Hold {
                 let (o, x, n) = (apply_point(on, o), apply_vector(on, x), apply_vector(on, n));
                 let y = n.cross(x);
                 let r = p - o;
-                // B's z against A's and its x along A's: the turn after the offset is none.
-                ((o, n, x), (p, -n, x), JointKind::PointOnPlane, vec![r.dot(x), r.dot(y), 0.0, 0.0, 0.0])
+                // B's z against A's and its x along A's: the turn after the offset is none. A side on
+                // the edge keeps its direction too: B's plane on A's, turning only about A's z (the
+                // edge's normal), which the parts' own plane keeps as it is.
+                let values = if self.second.is_some() { vec![r.dot(x), r.dot(y), 0.0] } else { vec![r.dot(x), r.dot(y), 0.0, 0.0, 0.0] };
+                let kind = if self.second.is_some() { JointKind::Planar } else { JointKind::PointOnPlane };
+                ((o, n, x), (p, -n, x), kind, values)
             }
             Along::Axis { z, round, .. } => {
                 let (c, z, x) = (apply_point(on, round.center), apply_vector(on, z), apply_vector(on, round.x));
@@ -298,8 +346,8 @@ impl Holds {
             };
             bodies.push((on, by));
             match held.iter_mut().find(|(p, _)| *p == (first, second)) {
-                Some((_, keys)) => keys.push(h.key),
-                None => held.push(((first, second), vec![h.key])),
+                Some((_, keys)) => keys.extend(h.keys()),
+                None => held.push(((first, second), h.keys().collect())),
             }
         }
         geometry.hold(held, self.around);
@@ -317,6 +365,16 @@ impl Holds {
                 return State::Broken;
             };
             if !((distance - h.distance).abs() <= self.tol) {
+                return State::Broken;
+            }
+            // A side on an edge: its second place at its distance too.
+            if let Some(second) = &h.second
+                && !frames
+                    .get(*on)
+                    .zip(frames.get(*by))
+                    .and_then(|(a, b)| h.second_distance(a, b))
+                    .is_some_and(|d| (d - second.distance).abs() <= self.tol)
+            {
                 return State::Broken;
             }
             if !on_it && state == State::On {
@@ -445,10 +503,14 @@ fn slide_from(s: &mut Session, asked: &joints::Reach, stop: &ContactStop, frame:
         if !same_places(&super::positions(s), &super::positions(&t)) {
             return no("the design's own solve places the parts elsewhere");
         }
-        // A touch let go of is no longer listed.
-        listed.extend(now.iter().filter(|h| !held.iter().any(|x| x.same(h))).cloned());
+        // A touch let go of is no longer listed; a place held on its own before and now held with
+        // another as a side is listed as the side.
+        for h in now.iter().filter(|h| !held.iter().any(|x| x.same(h))) {
+            listed.retain(|x| !x.same(h));
+            listed.push(h.clone());
+        }
         listed.retain(|h| now.iter().any(|x| x.same(h)));
-        report.held = listed.iter().map(|h| h.report.clone()).collect();
+        report.held = listed.iter().flat_map(Hold::reports).collect();
         held = now;
         if ran.is_some() {
             // Short of all else that would stop it: the next step goes on from here.
@@ -500,6 +562,7 @@ fn touches_held(s: &Session, geometry: &ContactGeometry, frames: &[Mat], stop: &
             continue;
         }
         let ((first, a), (second, b)) = (name(pair.0)?, name(pair.1)?);
+        let from = groups.len();
         for touch in &touches {
             let hold = Hold::of(touch, (first.clone(), second.clone()), (&a, &b));
             // A place held already, or one that is not touching.
@@ -520,16 +583,89 @@ fn touches_held(s: &Session, geometry: &ContactGeometry, frames: &[Mat], stop: &
                 None => groups.push((vec![touch.at], hold.into_iter().collect())),
             }
         }
+        // A part lying flat along a straight edge of the other touches it at two places of one side: where
+        // the reach stops on it, a place found here and another on the same edge within the bands a touch
+        // may be held at are held as the side. (A place met later, the part held already, is held as a
+        // touch of its own, as before.)
+        let partners: Vec<Hold> = if again {
+            Vec::new()
+        } else {
+            let near = geometry.touches_within(pair, frames, NEAR_BANDS * band).map(|(_, near)| near).unwrap_or_default();
+            near.iter().filter(|t| t.gap <= NEAR_BANDS * band).filter_map(|t| Hold::of(t, (first.clone(), second.clone()), (&a, &b))).collect()
+        };
+        let mut sides: Vec<Hold> = Vec::new();
+        let mut k = from;
+        while k < groups.len() {
+            let Some((_, holds)) = groups.get_mut(k) else { break };
+            // A place of a side found before.
+            if holds.iter().any(|h| sides.iter().any(|l| l.same(h))) {
+                groups.remove(k);
+                continue;
+            }
+            let side = holds.iter().find_map(|h| partners.iter().find_map(|p| line(h, p)));
+            if let Some(side) = side {
+                sides.push(side.clone());
+                *holds = vec![side];
+            }
+            k += 1;
+        }
     }
     let groups: Vec<Vec<Hold>> = groups.into_iter().map(|(_, holds)| holds).collect();
     (!groups.is_empty() && groups.iter().all(|g| !g.is_empty())).then_some(groups)
 }
 
 impl Hold {
-    /// Whether two holds are of one place of two parts: the same pieces of their outlines.
+    /// Whether two holds are of one place of two parts: the same pieces of their outlines (a side on
+    /// an edge is of both its places).
     fn same(&self, other: &Hold) -> bool {
-        self.pair == other.pair && self.key == other.key
+        self.pair == other.pair && self.keys().any(|k| other.keys().any(|o| o == k))
     }
+
+    /// The pieces of the outlines it holds: one place, or both of a side's.
+    fn keys(&self) -> impl Iterator<Item = TouchKey> + '_ {
+        std::iter::once(self.key).chain(self.second.as_ref().map(|s| s.key))
+    }
+
+    /// A side's two places, each held on its own (none for a touch at one place).
+    fn places(&self) -> Vec<Hold> {
+        let Some(second) = &self.second else { return Vec::new() };
+        let first = Hold { second: None, ..self.clone() };
+        let other = Hold {
+            point: second.point,
+            round: second.round,
+            key: second.key,
+            distance: second.distance,
+            report: second.report.clone(),
+            second: None,
+            ..self.clone()
+        };
+        vec![first, other]
+    }
+
+    /// The touches a reply lists for it: a side on an edge as its two places.
+    fn reports(&self) -> impl Iterator<Item = HeldTouch> + '_ {
+        std::iter::once(self.report.clone()).chain(self.second.as_ref().map(|s| s.report.clone()))
+    }
+}
+
+/// `first` and `other`, two places of one part held on one straight edge of the other, held as one: the
+/// side between them kept on the edge at both their distances, free to slide along it. `None` where they
+/// are not two places on one edge.
+fn line(first: &Hold, other: &Hold) -> Option<Hold> {
+    let (Along::Edge { o, x, n, .. }, Along::Edge { o: o2, x: x2, n: n2, .. }) = (first.along, other.along) else { return None };
+    let one_edge = o.dist(o2) <= SLACK && x.dist(x2) <= SLACK && n.dist(n2) <= SLACK;
+    let two_places = first.point.dist(other.point) > ONE_PLACE;
+    (first.second.is_none()
+        && other.second.is_none()
+        && first.pair == other.pair
+        && first.on == other.on
+        && first.by == other.by
+        && one_edge
+        && two_places)
+        .then(|| {
+            let second = Second { point: other.point, round: other.round, key: other.key, distance: f64::NAN, report: other.report.clone() };
+            Hold { second: Some(second), ..first.clone() }
+        })
 }
 
 /// The names of the bodies `pair` of `geometry`, as a hold has them.
@@ -633,9 +769,10 @@ impl Here<'_> {
         let mut t = self.s.scratch();
         for (k, h) in holds.iter_mut().enumerate() {
             let (on, by) = (frames.get(geometry.body_named(&h.on)?)?, frames.get(geometry.body_named(&h.by)?)?);
-            let distance = if h.distance.is_nan() || h.fresh { h.measure(on, by)?.0 } else { h.distance };
             let mut h = h.clone();
-            h.distance = distance;
+            if h.distance.is_nan() || h.fresh {
+                h.take_distances(on, by)?;
+            }
             let id = t.doc_mut().allocate_id().ok()?;
             let joint = h.joint(&t.doc, on, by, id, format!("Touch {}", k + 1))?;
             t.doc_mut().assembly.joints.push(joint);
@@ -664,13 +801,16 @@ impl Here<'_> {
     /// loops, each of two or more is let go of in turn and the rest driven: the trial that ends with
     /// the point nearest the target, nearer than with all of them, is kept, with the holds it kept.
     /// Else `holds` and `done` as they were. The touch let go of is no longer left out of the contact
-    /// checks of the drive: where its two parts meet again there, the drive stops.
+    /// checks of the drive: where its two parts meet again there, the drive stops. Where nothing is
+    /// left free, a side held on an edge is let go of at either of its places too, the other held.
     fn let_go(&self, holds: Vec<Hold>, done: Option<Trial>) -> (Vec<Hold>, Option<Trial>) {
+        let nothing = matches!(&done, None | Some(Trial::NothingFree));
         let short = match &done {
             None | Some(Trial::NothingFree) => true,
             Some(Trial::Driven { held_loop, .. }) => held_loop.is_some(),
         };
-        if !short || holds.len() < 2 {
+        let sides = if nothing { holds.iter().filter(|h| h.second.is_some()).count() } else { 0 };
+        if !short || holds.len() + sides < 2 {
             return (holds, done);
         }
         let base = match &done {
@@ -680,9 +820,22 @@ impl Here<'_> {
         let Some(base) = base else { return (holds, done) };
         let beat = base - joints::REACH_TOL;
         let mut best: Option<(f64, Vec<Hold>, Trial)> = None;
-        for k in 0..holds.len() {
+        let mut tries: Vec<Vec<Hold>> = Vec::new();
+        for k in (0..holds.len()).filter(|_| holds.len() >= 2) {
             let mut fewer = holds.clone();
             fewer.remove(k);
+            tries.push(fewer);
+        }
+        for (k, h) in holds.iter().enumerate().filter(|(_, h)| nothing && h.second.is_some()) {
+            for place in h.places() {
+                let mut fewer = holds.clone();
+                if let Some(slot) = fewer.get_mut(k) {
+                    *slot = place;
+                }
+                tries.push(fewer);
+            }
+        }
+        for mut fewer in tries {
             let Some(trial @ Trial::Driven { .. }) = self.drive(&mut fewer, false, Some(beat)) else { continue };
             let Trial::Driven { t, .. } = &trial else { continue };
             let Some(m) = miss(t, self.asked) else { continue };
@@ -737,8 +890,7 @@ impl Here<'_> {
             // the distance changes with the square of the turn, and the tolerance with it would be a
             // turn of degrees).
             if h.distance.is_nan() || h.fresh {
-                h.distance = h.measure(on, by)?.0;
-                h.report.distance = h.distance;
+                h.take_distances(on, by)?;
                 h.fresh = false;
             }
             let id = t.doc_mut().allocate_id().ok()?;

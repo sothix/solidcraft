@@ -92,6 +92,31 @@ fn a_bar_lying_flat_on_a_face_slides_along_it_to_the_shoulder() {
     }
 }
 
+#[test]
+fn a_bar_lying_flat_on_a_face_is_held_along_its_side_as_one_touch() {
+    let mut s = flat_bar();
+    clear(&mut s);
+    for k in 1..=10 {
+        let x = -20.0 + f64::from(k);
+        counts::take();
+        let r = reach(&mut s, "Bar", Vec3::new(-20.0, 82.0, 2.5), (x, 81.5, 2.5), false);
+        let (drives, _) = counts::take();
+        clear(&mut s);
+        // Its corner at the pin's end and its round end, both on the face: listed as two touches.
+        let held: Vec<(&str, &str)> = r["slid"]["held"]
+            .as_array()
+            .map(|h| h.iter().map(|t| (t["by"].as_str().unwrap_or(""), t["on"].as_str().unwrap_or(""))).collect())
+            .unwrap_or_default();
+        assert_eq!(held, [("corner", "edge"), ("arc", "edge")], "step {k}: {r}");
+        // Held as the side from the start: the reach's own drive, the side's and, where the round
+        // starts a hair past its end, the side's again with that taken as on it. Two places held one
+        // after the other drove the corner alone first, then both, then each let go of.
+        assert!(drives <= 3, "step {k}: {drives} drives");
+        let slide = values(&mut s, "Pin")[1];
+        assert!((slide - f64::from(k)).abs() < 2e-3, "step {k}: slide {slide}");
+    }
+}
+
 /// Two blocks 24 x 40 on sliders along x, the second 0.001 past the first (its slider 0..10), face
 /// to face square on, their sides on the same lines y ±20.
 fn two_blocks() -> Session {
